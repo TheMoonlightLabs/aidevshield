@@ -484,6 +484,27 @@ ALTER TABLE accounts RENAME COLUMN legacy_key TO credit_card_num;
           }
         },
         expected: { compliant: false, severity: "CRITICAL", rule_ids: ["MCP_OAUTH_INSECURE_ISSUER"] }
+      },
+      {
+        id: "case-6-pkce-missing-s256",
+        input: {
+          mcp_url: "https://mcp.nos256.example/mcp",
+          unauth_status: 401,
+          www_authenticate: 'Bearer resource_metadata="https://mcp.nos256.example/.well-known/oauth-protected-resource"',
+          prm_status: 200,
+          prm: {
+            resource: "https://mcp.nos256.example/mcp",
+            authorization_servers: ["https://auth.nos256.example"]
+          },
+          as_metadata: {
+            issuer: "https://auth.nos256.example",
+            authorization_endpoint: "https://auth.nos256.example/authorize",
+            token_endpoint: "https://auth.nos256.example/token",
+            code_challenge_methods_supported: [],
+            resource_indicators_supported: true
+          }
+        },
+        expected: { compliant: false, severity: "HIGH", rule_ids: ["MCP_OAUTH_PKCE_MISSING_S256"] }
       }
     ]
   };
