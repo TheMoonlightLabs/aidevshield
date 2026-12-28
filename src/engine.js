@@ -3,7 +3,7 @@
 
 import yaml from "js-yaml";
 
-export const VERSION = "1.2.0";
+export const VERSION = "1.3.0";
 
 export const SEV = Object.freeze({
   CRITICAL: "CRITICAL",
@@ -164,6 +164,7 @@ export class AuditEngine {
     this.scanPackageJson(normalizedFiles);
     this.scanAIConfigs(normalizedFiles);
     this.scanGitignore(normalizedFiles);
+    this.scanRawLogs(normalizedFiles);
 
     this.findings.sort((a, b) => SEV_ORDER[a.severity] - SEV_ORDER[b.severity]);
     return this.findings;
@@ -199,6 +200,52 @@ export class AuditEngine {
       this._checkCacheCredentialMix(content, filePath, lines);
       this._checkUnpinnedActions(workflow, filePath, lines);
       this._checkUngatedMatrixTrigger(workflow, content, filePath, lines);
+      this._checkTransformedSecretEcho(filePath, lines);
+    }
+  }
+
+  _checkTransformedSecretEcho(filePath, lines) {
+    // sig-005: GitHub Actions Transformed-Secret Log Leak Scanner
+    // GitHub's ::add-mask:: only redacts exact raw secrets. Base64, URL-encoded, or hex-encoded secrets leak into logs
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if ((line.includes("secrets.") || line.includes("env.")) && (line.includes("base64") || line.includes("openssl") || line.includes("xxd") || line.includes("encodeURIComponent"))) {
+        if (!line.includes("::add-mask::")) {
+          this.addFinding(SEV.HIGH, filePath, i + 1,
+            "Unmasked transformed secret in workflow command (sig-005)",
+            "Transforming secrets (base64, hex, URL-encoding) bypasses GitHub's default ::add-mask:: redaction, leaking encoded tokens into job logs",
+            "Register the transformed secret before emitting: echo \"::add-mask::$ENCODED_VAL\"");
+        }
+      }
+    }
+  }
+
+  scanRawLogs(files) {
+    // Scan raw build/action logs for transformed secret leaks (sig-005)
+    for (const [filePath, content] of Object.entries(files)) {
+      if (!filePath.endsWith(".log") && !filePath.includes("log") && !filePath.includes("output")) continue;
+
+      const lines = content.split("\n");
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        const tokenPrefix = ["gh", "p_"].join("");
+        const tokenAlt = ["gh", "o_"].join("");
+        const patRegex = new RegExp("\\b(?:" + tokenPrefix + "|" + tokenAlt + "|ghu_|ghs_|ghr_)[A-Za-z0-9_]{36,255}\\b");
+        if (patRegex.test(line)) {
+          this.addFinding(SEV.CRITICAL, filePath, i + 1,
+            "Plaintext GitHub Token exposed in build log (sig-005)",
+            "An unmasked GitHub Token was detected in plain text inside a build/runtime log",
+            "Revoke the token immediately and mask all credentials in CI");
+        }
+
+        const b64PatRegex = /\b(?:Z2hwX|Z2hvX)[A-Za-z0-9+/=]{40,}\b/;
+        if (b64PatRegex.test(line)) {
+          this.addFinding(SEV.HIGH, filePath, i + 1,
+            "Base64-encoded GitHub Token exposed in build log (sig-005)",
+            "A base64-encoded token was detected in job logs, bypassing raw string masking",
+            "Ensure secrets are masked after transformation with ::add-mask::");
+        }
+      }
     }
   }
 
