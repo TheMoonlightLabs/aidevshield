@@ -3,7 +3,7 @@
 
 import yaml from "js-yaml";
 
-export const VERSION = "1.3.0";
+export const VERSION = "1.4.0";
 
 export const SEV = Object.freeze({
   CRITICAL: "CRITICAL",
@@ -165,6 +165,7 @@ export class AuditEngine {
     this.scanAIConfigs(normalizedFiles);
     this.scanGitignore(normalizedFiles);
     this.scanRawLogs(normalizedFiles);
+    this.scanSqlMigrations(normalizedFiles);
 
     this.findings.sort((a, b) => SEV_ORDER[a.severity] - SEV_ORDER[b.severity]);
     return this.findings;
@@ -244,6 +245,136 @@ export class AuditEngine {
             "Base64-encoded GitHub Token exposed in build log (sig-005)",
             "A base64-encoded token was detected in job logs, bypassing raw string masking",
             "Ensure secrets are masked after transformation with ::add-mask::");
+        }
+      }
+    }
+  }
+
+  scanSqlMigrations(files) {
+    // sig-007: Postgres PII Masking Drift Scanner for SQL migrations against Greenmask/anon manifests
+    const PII_NAME_PATTERNS = [
+      /iban/i,
+      /phone(?:_number)?/i,
+      /ssn|social_security/i,
+      /email/i,
+      /credit_card|card_number|cvv/i,
+      /passport/i,
+      /date_of_birth|dob/i,
+      /full_name|first_name|last_name/i,
+      /address|zip_code|postal_code/i,
+      /tax_id/i,
+      /national_id/i,
+    ];
+
+    function normalizeIdentifier(raw) {
+      if (!raw) return "";
+      let clean = raw.trim();
+      if ((clean.startsWith('"') && clean.endsWith('"')) || (clean.startsWith('`') && clean.endsWith('`'))) {
+        clean = clean.slice(1, -1);
+      }
+      return clean.toLowerCase();
+    }
+
+    function parseTableAndColumn(rawTable, rawColumn) {
+      let table = normalizeIdentifier(rawTable);
+      if (table.includes(".")) {
+        const parts = table.split(".");
+        table = parts[parts.length - 1];
+      }
+      const column = normalizeIdentifier(rawColumn);
+      return { table, column, fullKey: `${table}.${column}` };
+    }
+
+    const manifestFiles = [
+      "greenmask.yaml", "greenmask.yml",
+      "anonymizer.yaml", "anonymizer.yml",
+      "masking-manifest.json", "masking.json"
+    ];
+
+    let manifestColumns = new Set();
+    for (const [filePath, content] of Object.entries(files)) {
+      const fileName = filePath.split("/").pop();
+      if (manifestFiles.includes(fileName)) {
+        try {
+          if (fileName.endsWith(".json")) {
+            const data = JSON.parse(content);
+            const cols = Array.isArray(data) ? data : (data.masking_manifest_columns || data.columns || []);
+            for (const c of cols) manifestColumns.add(c.toLowerCase().trim());
+          } else {
+            const doc = yaml.load(content);
+            if (doc && typeof doc === "object") {
+              if (Array.isArray(doc.columns)) {
+                for (const c of doc.columns) manifestColumns.add(c.toLowerCase().trim());
+              }
+              if (Array.isArray(doc.tables)) {
+                for (const t of doc.tables) {
+                  if (t.name && Array.isArray(t.columns)) {
+                    for (const c of t.columns) {
+                      const cName = typeof c === "string" ? c : c.name;
+                      if (cName) manifestColumns.add(`${t.name.toLowerCase()}.${cName.toLowerCase()}`);
+                    }
+                  }
+                }
+              }
+            }
+          }
+        } catch {
+          // ignore parse errors
+        }
+      }
+    }
+
+    for (const [filePath, content] of Object.entries(files)) {
+      if (!filePath.endsWith(".sql")) continue;
+
+      const lines = content.split("\n");
+
+      // Check ALTER TABLE ... ADD COLUMN
+      const alterRegex = /ALTER\s+TABLE\s+(?:ONLY\s+)?([^\s;(]+)\s+ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?([^\s,;()]+)\s+([^,;]+)/gi;
+      let match;
+      while ((match = alterRegex.exec(content)) !== null) {
+        const rawTable = match[1];
+        const rawCol = match[2];
+        const { table, column, fullKey } = parseTableAndColumn(rawTable, rawCol);
+
+        const isPii = PII_NAME_PATTERNS.some((p) => p.test(column));
+        if (isPii) {
+          const isMasked = manifestColumns.has(fullKey) || manifestColumns.has(column);
+          if (!isMasked) {
+            const lineNum = lines.findIndex((l) => l.includes(match[0].slice(0, 30)) || l.includes(rawCol)) + 1;
+            this.addFinding(
+              SEV.HIGH,
+              filePath,
+              lineNum || 1,
+              `Unmasked PII column in SQL migration (sig-007): ${fullKey}`,
+              `Column "${fullKey}" contains sensitive PII but is not registered in Greenmask/anon manifest`,
+              `Register "${fullKey}" in greenmask.yml or anonymizer.yml before AI agents query Postgres`
+            );
+          }
+        }
+      }
+
+      // Check RENAME COLUMN
+      const renameRegex = /ALTER\s+TABLE\s+(?:ONLY\s+)?([^\s;(]+)\s+RENAME\s+(?:COLUMN\s+)?([^\s]+)\s+TO\s+([^\s,;()]+)/gi;
+      while ((match = renameRegex.exec(content)) !== null) {
+        const rawTable = match[1];
+        const rawCol = match[3];
+        const { table, column, fullKey } = parseTableAndColumn(rawTable, rawCol);
+
+        const isPii = PII_NAME_PATTERNS.some((p) => p.test(column));
+        if (isPii) {
+          const isMasked = manifestColumns.has(fullKey) || manifestColumns.has(column);
+          if (!isMasked) {
+            const lineNum = lines.findIndex((l) => l.includes(rawCol)) + 1;
+            this.addFinding(
+              SEV.HIGH,
+              filePath,
+              lineNum || 1,
+              `Unmasked PII column in SQL migration (sig-007): ${fullKey}`,
+              `Renamed column "${fullKey}" contains sensitive PII but is not registered in Greenmask/anon manifest`,
+              `Register "${fullKey}" in greenmask.yml or anonymizer.yml before AI agents query Postgres`
+            );
+          }
         }
       }
     }
