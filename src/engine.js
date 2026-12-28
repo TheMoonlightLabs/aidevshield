@@ -1212,7 +1212,7 @@ export class AuditEngine {
       });
     }
 
-    // 2. Check RFC 7636 PKCE S256-only enforcement (OAuth 2.1 forbids 'plain' code_challenge_method)
+    // 2. Check RFC 7636 PKCE S256-only enforcement (OAuth 2.1 forbids 'plain' and mandates 'S256')
     if (asMeta) {
       const challengeMethods = Array.isArray(asMeta.code_challenge_methods_supported)
         ? asMeta.code_challenge_methods_supported
@@ -1227,6 +1227,18 @@ export class AuditEngine {
           title: "MCP_OAUTH_PKCE_PLAIN: Authorization server advertises OAuth-2.1-forbidden 'plain' PKCE",
           detail: "Authorization server advertises 'plain' in code_challenge_methods_supported. OAuth 2.1 requires S256 and strictly disallows 'plain' PKCE to prevent authorization code interception.",
           fix: "Remove 'plain' from code_challenge_methods_supported and require S256 code challenge method.",
+        });
+      }
+
+      const hasS256 = challengeMethods.some((m) => typeof m === "string" && m.toUpperCase() === "S256");
+      if (!hasS256) {
+        ruleIds.add("MCP_OAUTH_PKCE_MISSING_S256");
+        findings.push({
+          rule_id: "MCP_OAUTH_PKCE_MISSING_S256",
+          severity: SEV.HIGH,
+          title: "MCP_OAUTH_PKCE_MISSING_S256: Authorization server omits required S256 PKCE support",
+          detail: "Authorization server does not advertise 'S256' in code_challenge_methods_supported. OAuth 2.1 strictly mandates SHA-256 code challenges (S256).",
+          fix: "Add 'S256' to code_challenge_methods_supported and mandate PKCE S256 for all authorization code flows.",
         });
       }
 
