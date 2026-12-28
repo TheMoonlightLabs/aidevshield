@@ -634,11 +634,16 @@ export default {
         });
       }
 
-      const files = body.files;
+      let files = body.files;
+      if (!files && typeof body.code === "string") {
+        const defaultPath = body.path || ".github/workflows/ci.yml";
+        files = { [defaultPath]: body.code };
+      }
+
       if (!files || typeof files !== "object" || Array.isArray(files)) {
         return new Response(JSON.stringify({
           error: "Bad Request",
-          detail: "Field 'files' is required and must be an object of { [path: string]: string }"
+          detail: "Field 'files' (or 'code') is required and must be an object of { [path: string]: string }"
         }), {
           status: 400,
           headers: { ...corsHeaders, "Content-Type": "application/json" }
