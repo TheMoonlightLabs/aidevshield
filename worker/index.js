@@ -463,6 +463,37 @@ const OPENAPI_SPEC = {
         }
       }
     },
+    "/api/mcp/diff": {
+      post: {
+        summary: "Compare pinned baseline MCP snapshot against runtime snapshot (sig-010 rug-pull diff)",
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                properties: {
+                  pinned: { type: "object" },
+                  current: { type: "object" }
+                },
+                required: ["pinned", "current"]
+              }
+            }
+          }
+        },
+        responses: {
+          "200": {
+            description: "Diff results including drift_detected, severity, rule_ids, and findings"
+          },
+          "400": {
+            description: "Missing or malformed pinned/current snapshot"
+          },
+          "413": {
+            description: "Payload exceeds 500KB cap"
+          }
+        }
+      }
+    },
     "/health": {
       get: {
         summary: "Service liveness, version, and performance telemetry",
@@ -498,6 +529,20 @@ Returns:
 
 ### GET /health
 Returns JSON health, uptime, version, and scan engine telemetry.
+
+### POST /api/mcp/diff
+Compares a pinned baseline MCP snapshot against a live/runtime MCP snapshot (sig-010):
+\`\`\`json
+{
+  "pinned": { "tools": [ ... ] },
+  "current": { "tools": [ ... ] }
+}
+\`\`\`
+Detects:
+- \`MCP_RUGPULL_MUTATION\` (CRITICAL)
+- \`MCP_ANNOTATION_SPOOFING\` (HIGH)
+- \`MCP_UNAPPROVED_TOOL\` (HIGH)
+- \`MCP_SCHEMA_CONTRACT_DRIFT\` (HIGH)
 
 ### GET /api/openapi.json
 Returns OpenAPI 3.1.0 specification.
@@ -539,7 +584,8 @@ export default {
           "unpinned_actions", "cacheract", "lifecycle_rce", "hidden_unicode_prompt_injection",
           "mcp_command_risks", "env_exposure", "sig003_ungated_matrix_prs",
           "sig005_transformed_secret_leaks", "sig007_postgres_pii_masking_drift",
-          "sig008_mcp_tool_collision_idempotency", "sig009_mcp_tool_poisoning_shadowing"
+          "sig008_mcp_tool_collision_idempotency", "sig009_mcp_tool_poisoning_shadowing",
+          "sig010_mcp_rugpull_mutation_diff"
         ],
         timestamp: new Date().toISOString()
       }), {
@@ -707,6 +753,92 @@ export default {
         return new Response(JSON.stringify({
           error: "Internal Server Error",
           detail: `Scan engine error: ${err.message}`
+        }), {
+          status: 500,
+          headers: { ...corsHeaders, "Content-Type": "application/json" }
+        });
+      }
+    }
+
+    // POST /api/mcp/diff endpoint (sig-010 rug-pull diff engine)
+    if (url.pathname === "/api/mcp/diff") {
+      if (request.method !== "POST") {
+        return new Response(JSON.stringify({
+          error: "Method Not Allowed",
+          detail: "POST /api/mcp/diff requires a JSON request body with 'pinned' and 'current' snapshots"
+        }), {
+          status: 405,
+          headers: { ...corsHeaders, "Content-Type": "application/json" }
+        });
+      }
+
+      const contentLength = parseInt(request.headers.get("content-length") || "0", 10);
+      if (contentLength > 512 * 1024) {
+        return new Response(JSON.stringify({
+          error: "Payload Too Large",
+          detail: "Payload exceeds 512KB limit"
+        }), {
+          status: 413,
+          headers: { ...corsHeaders, "Content-Type": "application/json" }
+        });
+      }
+
+      let body;
+      try {
+        body = await request.json();
+      } catch (err) {
+        return new Response(JSON.stringify({
+          error: "Bad Request",
+          detail: "Invalid JSON in request body"
+        }), {
+          status: 400,
+          headers: { ...corsHeaders, "Content-Type": "application/json" }
+        });
+      }
+
+      if (!body || typeof body !== "object") {
+        return new Response(JSON.stringify({
+          error: "Bad Request",
+          detail: "Request body must be a JSON object"
+        }), {
+          status: 400,
+          headers: { ...corsHeaders, "Content-Type": "application/json" }
+        });
+      }
+
+      const { pinned, current } = body;
+      if (!pinned || typeof pinned !== "object") {
+        return new Response(JSON.stringify({
+          error: "Bad Request",
+          detail: "Missing or invalid 'pinned' snapshot object"
+        }), {
+          status: 400,
+          headers: { ...corsHeaders, "Content-Type": "application/json" }
+        });
+      }
+
+      if (!current || typeof current !== "object") {
+        return new Response(JSON.stringify({
+          error: "Bad Request",
+          detail: "Missing or invalid 'current' snapshot object"
+        }), {
+          status: 400,
+          headers: { ...corsHeaders, "Content-Type": "application/json" }
+        });
+      }
+
+      try {
+        const engine = new AuditEngine();
+        const diffResult = engine.diffMCPSnapshots(pinned, current);
+
+        return new Response(JSON.stringify(diffResult, null, 2), {
+          status: 200,
+          headers: { ...corsHeaders, "Content-Type": "application/json" }
+        });
+      } catch (err) {
+        return new Response(JSON.stringify({
+          error: "Internal Server Error",
+          detail: `Diff engine error: ${err.message}`
         }), {
           status: 500,
           headers: { ...corsHeaders, "Content-Type": "application/json" }
