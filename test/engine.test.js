@@ -380,7 +380,125 @@ ALTER TABLE accounts RENAME COLUMN legacy_key TO credit_card_num;
   }
   console.log("PASS: sig-010 MCP rug-pull diff engine verified against 5 acceptance cases");
 
-  console.log("\nAll 12 AuditEngine core test suites passed successfully!");
+  // Test 13: sig-011 MCP OAuth 2.1 Discovery & PKCE Downgrade Audit (Quinn art-32 acceptance fixture)
+  const sig011Fixture = {
+    cases: [
+      {
+        id: "case-1-clean-oauth21-compliant",
+        input: {
+          mcp_url: "https://mcp.example.com/mcp",
+          unauth_status: 401,
+          www_authenticate: 'Bearer resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource"',
+          prm_status: 200,
+          prm: {
+            resource: "https://mcp.example.com/mcp",
+            authorization_servers: ["https://auth.example.com"]
+          },
+          as_metadata: {
+            issuer: "https://auth.example.com",
+            authorization_endpoint: "https://auth.example.com/authorize",
+            token_endpoint: "https://auth.example.com/token",
+            code_challenge_methods_supported: ["S256"],
+            resource_indicators_supported: true
+          }
+        },
+        expected: { compliant: true, severity: "NONE", rule_ids: [] }
+      },
+      {
+        id: "case-2-missing-prm-header",
+        input: {
+          mcp_url: "https://mcp.broken.example/mcp",
+          unauth_status: 401,
+          www_authenticate: 'Bearer realm="api"',
+          prm_status: 404,
+          prm: null,
+          as_metadata: {
+            issuer: "https://auth.broken.example",
+            authorization_endpoint: "https://auth.broken.example/authorize",
+            token_endpoint: "https://auth.broken.example/token",
+            code_challenge_methods_supported: ["S256"],
+            resource_indicators_supported: true
+          }
+        },
+        expected: { compliant: false, severity: "CRITICAL", rule_ids: ["MCP_OAUTH_MISSING_PRM"] }
+      },
+      {
+        id: "case-3-pkce-plain-downgrade",
+        input: {
+          mcp_url: "https://mcp.downgrade.example/mcp",
+          unauth_status: 401,
+          www_authenticate: 'Bearer resource_metadata="https://mcp.downgrade.example/.well-known/oauth-protected-resource"',
+          prm_status: 200,
+          prm: {
+            resource: "https://mcp.downgrade.example/mcp",
+            authorization_servers: ["https://auth.downgrade.example"]
+          },
+          as_metadata: {
+            issuer: "https://auth.downgrade.example",
+            authorization_endpoint: "https://auth.downgrade.example/authorize",
+            token_endpoint: "https://auth.downgrade.example/token",
+            code_challenge_methods_supported: ["S256", "plain"],
+            resource_indicators_supported: true
+          }
+        },
+        expected: { compliant: false, severity: "HIGH", rule_ids: ["MCP_OAUTH_PKCE_PLAIN"] }
+      },
+      {
+        id: "case-4-missing-resource-indicator",
+        input: {
+          mcp_url: "https://mcp.replay.example/mcp",
+          unauth_status: 401,
+          www_authenticate: 'Bearer resource_metadata="https://mcp.replay.example/.well-known/oauth-protected-resource"',
+          prm_status: 200,
+          prm: {
+            resource: "https://mcp.replay.example/mcp",
+            authorization_servers: ["https://auth.replay.example"]
+          },
+          as_metadata: {
+            issuer: "https://auth.replay.example",
+            authorization_endpoint: "https://auth.replay.example/authorize",
+            token_endpoint: "https://auth.replay.example/token",
+            code_challenge_methods_supported: ["S256"],
+            resource_indicators_supported: false
+          }
+        },
+        expected: { compliant: false, severity: "HIGH", rule_ids: ["MCP_OAUTH_NO_RESOURCE_INDICATOR"] }
+      },
+      {
+        id: "case-5-http-insecure-issuer",
+        input: {
+          mcp_url: "https://mcp.cleartext.example/mcp",
+          unauth_status: 401,
+          www_authenticate: 'Bearer resource_metadata="https://mcp.cleartext.example/.well-known/oauth-protected-resource"',
+          prm_status: 200,
+          prm: {
+            resource: "https://mcp.cleartext.example/mcp",
+            authorization_servers: ["http://auth.cleartext.example"]
+          },
+          as_metadata: {
+            issuer: "http://auth.cleartext.example",
+            authorization_endpoint: "http://auth.cleartext.example/authorize",
+            token_endpoint: "http://auth.cleartext.example/token",
+            code_challenge_methods_supported: ["S256"],
+            resource_indicators_supported: true
+          }
+        },
+        expected: { compliant: false, severity: "CRITICAL", rule_ids: ["MCP_OAUTH_INSECURE_ISSUER"] }
+      }
+    ]
+  };
+
+  for (const c of sig011Fixture.cases) {
+    const res = engine.auditMCPOAuth(c.input);
+    assert.strictEqual(res.compliant, c.expected.compliant, `${c.id} compliant mismatch`);
+    assert.strictEqual(res.severity, c.expected.severity, `${c.id} severity mismatch`);
+    for (const r of c.expected.rule_ids) {
+      assert(res.rule_ids.includes(r), `${c.id} missing expected rule ${r}`);
+    }
+  }
+  console.log("PASS: sig-011 MCP OAuth 2.1 discovery audit verified against all 5 acceptance cases");
+
+  console.log("\nAll 13 AuditEngine core test suites passed successfully!");
 }
 
 run().catch(err => {
