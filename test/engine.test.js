@@ -79,7 +79,27 @@ jobs:
   assert(sarif.runs[0].results.length > 0, "SARIF has findings");
   console.log("PASS: SARIF 2.1.0 generation verified");
 
-  console.log("\nAll 6 AuditEngine core test suites passed successfully!");
+  // Test 7: sig-003 ungated matrix detection
+  findings = engine.scan({
+    ".github/workflows/matrix-ci.yml": `
+name: Matrix CI
+on: pull_request
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [18, 20, 22]
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm test
+`
+  });
+  assert(findings.some(f => f.severity === SEV.MEDIUM && f.title.includes("Ungated CI matrix")), "Should catch ungated matrix trigger on pull_request (sig-003)");
+  console.log("PASS: sig-003 ungated matrix detection verified");
+
+  console.log("\nAll 7 AuditEngine core test suites passed successfully!");
 }
 
 run().catch(err => {
