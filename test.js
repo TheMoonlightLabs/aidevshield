@@ -337,7 +337,7 @@ console.log("\n  \x1b[4mModule Exports\x1b[0m\n");
 
 assert(typeof Scanner === "function", "Exports Scanner class");
 assert(typeof SEV === "object" && Object.isFrozen(SEV), "Exports frozen SEV constants");
-assert(typeof VERSION === "string" && (VERSION === "1.0.0" || VERSION === "1.3.0" || VERSION === "1.4.0" || VERSION === "1.5.0" || VERSION === "1.6.0" || VERSION === "1.7.0"), "Exports VERSION string");
+assert(typeof VERSION === "string" && (VERSION === "1.0.0" || VERSION === "1.3.0" || VERSION === "1.4.0" || VERSION === "1.5.0" || VERSION === "1.6.0" || VERSION === "1.7.0" || VERSION === "1.8.0"), "Exports VERSION string");
 
 // ---------------------------------------------------------------------------
 // 22. Finding structure
