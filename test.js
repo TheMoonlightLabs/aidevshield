@@ -337,7 +337,7 @@ console.log("\n  \x1b[4mModule Exports\x1b[0m\n");
 
 assert(typeof Scanner === "function", "Exports Scanner class");
 assert(typeof SEV === "object" && Object.isFrozen(SEV), "Exports frozen SEV constants");
-assert(typeof VERSION === "string" && (VERSION === "1.0.0" || VERSION === "1.3.0" || VERSION === "1.4.0"), "Exports VERSION string");
+assert(typeof VERSION === "string" && (VERSION === "1.0.0" || VERSION === "1.3.0" || VERSION === "1.4.0" || VERSION === "1.5.0"), "Exports VERSION string");
 
 // ---------------------------------------------------------------------------
 // 22. Finding structure
@@ -530,6 +530,55 @@ try {
   try { cliSarif = JSON.parse(e.stdout); } catch { cliSarif = null; }
   assert(cliSarif && cliSarif.version === "2.1.0", "CLI --sarif output is valid SARIF");
 }
+
+// ---------------------------------------------------------------------------
+// 27. sig-008: MCP Tool Collision & Mutating Idempotency Tests
+// ---------------------------------------------------------------------------
+console.log("\n  \x1b[4mMCP Tools — sig-008 Tool Collision & Idempotency\x1b[0m\n");
+
+const mcpTestDir = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-test-"));
+fs.writeFileSync(
+  path.join(mcpTestDir, "mcp-tools.json"),
+  JSON.stringify({
+    tools: [
+      {
+        server: "slack-mcp",
+        name: "send_message",
+        description: "Post message",
+        inputSchema: { type: "object", properties: { text: { type: "string" } } }
+      },
+      {
+        server: "discord-mcp",
+        name: "send_message",
+        description: "Post message",
+        inputSchema: { type: "object", properties: { text: { type: "string" } } }
+      },
+      {
+        server: "billing-mcp",
+        name: "create_invoice",
+        description: "Invoice customer",
+        inputSchema: { type: "object", properties: { amount: { type: "integer" } } }
+      }
+    ]
+  })
+);
+
+const mcpScanner = new Scanner(mcpTestDir);
+const mcpFindings = mcpScanner.scan();
+
+assert(
+  mcpFindings.some(f => f.severity === SEV.HIGH && f.title.includes("MCP_TOOL_NAME_COLLISION")),
+  "Detects cross-server tool collision on send_message (sig-008)"
+);
+assert(
+  mcpFindings.some(f => f.severity === SEV.MEDIUM && f.title.includes("MCP_MUTATING_NO_IDEMPOTENCY_KEY") && f.title.includes("create_invoice")),
+  "Detects missing idempotency_key on mutating tool create_invoice (sig-008)"
+);
+
+// Clean up
+try {
+  fs.rmSync(mcpTestDir, { recursive: true, force: true });
+} catch {}
 
 // ---------------------------------------------------------------------------
 // Summary
