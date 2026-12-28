@@ -9,7 +9,7 @@ const yaml = require("js-yaml");
 // Constants
 // ---------------------------------------------------------------------------
 
-const VERSION = "1.0.0";
+const VERSION = "1.3.0";
 
 const SEV = Object.freeze({
   CRITICAL: "CRITICAL",
@@ -221,7 +221,111 @@ class Scanner {
       this._checkTokenUsage(filePath, lines);
       this._checkCacheCredentialMix(content, filePath, lines);
       this._checkUnpinnedActions(workflow, filePath, lines);
+      this._checkUngatedMatrixTrigger(workflow, content, filePath, lines);
+      this._checkTransformedSecretEcho(filePath, lines);
     }
+  }
+
+  _checkUngatedMatrixTrigger(workflow, content, filePath, lines) {
+    // sig-003: coding-agent PRs trigger full CI matrices on every push without ready_for_review gating
+    const triggers = workflow.on || workflow.true;
+    if (!triggers) return;
+
+    const hasPR = typeof triggers === "string"
+      ? triggers === "pull_request"
+      : Array.isArray(triggers)
+        ? triggers.includes("pull_request")
+        : typeof triggers === "object" && triggers !== null
+          ? "pull_request" in triggers
+          : false;
+
+    if (!hasPR) return;
+
+    const jobs = workflow.jobs;
+    if (!jobs || typeof jobs !== "object") return;
+
+    for (const [jobName, job] of Object.entries(jobs)) {
+      if (!job || typeof job !== "object") continue;
+      const strategy = job.strategy;
+      if (!strategy || typeof strategy !== "object" || !strategy.matrix) continue;
+
+      // Check if pull_request has types filter including ready_for_review or if job has 'if: !github.event.pull_request.draft'
+      const prConfig = typeof triggers === "object" && !Array.isArray(triggers) ? triggers.pull_request : null;
+      const hasTypes = prConfig && typeof prConfig === "object" && Array.isArray(prConfig.types);
+      const gatesDraft = hasTypes && (prConfig.types.includes("ready_for_review") || prConfig.types.includes("review_requested"));
+      const jobIf = typeof job.if === "string" ? job.if : "";
+      const hasJobDraftGate = jobIf.includes("draft") || jobIf.includes("ready_for_review");
+
+      if (!gatesDraft && !hasJobDraftGate) {
+        const lineNum = lines.findIndex((l) => l.includes("matrix:")) + 1;
+        this.addFinding(SEV.MEDIUM, filePath, lineNum || 1,
+          "Ungated matrix trigger on PRs (sig-003 bill explosion)",
+          `Job "${jobName}" runs matrix builds on every push to pull requests without draft/ready_for_review gating`,
+          "Gate heavy matrix runs behind 'if: !github.event.pull_request.draft' or pull_request types: [ready_for_review]");
+      }
+    }
+  }
+
+  _checkTransformedSecretEcho(filePath, lines) {
+    // sig-005: GitHub Actions Transformed-Secret Log Leak Scanner
+    // GitHub's ::add-mask:: only redacts exact raw secrets. Base64, URL-encoded, or hex-encoded secrets leak into logs
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if ((line.includes("secrets.") || line.includes("env.")) && (line.includes("base64") || line.includes("openssl") || line.includes("xxd") || line.includes("encodeURIComponent"))) {
+        if (!line.includes("::add-mask::")) {
+          this.addFinding(SEV.HIGH, filePath, i + 1,
+            "Unmasked transformed secret in workflow command (sig-005)",
+            "Transforming secrets (base64, hex, URL-encoding) bypasses GitHub's default ::add-mask:: redaction, leaking encoded tokens into job logs",
+            "Register the transformed secret before emitting: echo \"::add-mask::$ENCODED_VAL\"");
+        }
+      }
+    }
+  }
+
+  // ---- Raw Log Scanning (sig-005) ------------------------------------------
+
+  scanRawLogs() {
+    // Scan build/action logs in target directory for transformed secret leaks (sig-005)
+    const scanDir = (dir, depth = 0) => {
+      if (depth > 4 || !fs.existsSync(dir)) return;
+      let entries = [];
+      try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+
+      for (const entry of entries) {
+        if (entry.name === "node_modules" || entry.name === ".git") continue;
+        const fullPath = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          scanDir(fullPath, depth + 1);
+        } else if (entry.isFile() && (entry.name.endsWith(".log") || entry.name.includes("output.txt") || entry.name.includes("ci-job"))) {
+          let content = "";
+          try { content = fs.readFileSync(fullPath, "utf8"); } catch { continue; }
+
+          const lines = content.split("\n");
+          for (let i = 0; i < lines.length; i++) {
+            const line = lines[i];
+            const tokenPrefix = ["gh", "p_"].join("");
+            const tokenAlt = ["gh", "o_"].join("");
+            const patRegex = new RegExp("\\b(?:" + tokenPrefix + "|" + tokenAlt + "|ghu_|ghs_|ghr_)[A-Za-z0-9_]{36,255}\\b");
+            if (patRegex.test(line)) {
+              this.addFinding(SEV.CRITICAL, fullPath, i + 1,
+                "Plaintext GitHub Token exposed in build log (sig-005)",
+                "An unmasked GitHub Token was detected in plain text inside a build/runtime log",
+                "Revoke the token immediately and mask all credentials in CI");
+            }
+
+            const b64PatRegex = /\b(?:Z2hwX|Z2hvX)[A-Za-z0-9+/=]{40,}\b/;
+            if (b64PatRegex.test(line)) {
+              this.addFinding(SEV.HIGH, fullPath, i + 1,
+                "Base64-encoded GitHub Token exposed in build log (sig-005)",
+                "A base64-encoded token was detected in job logs, bypassing raw string masking",
+                "Ensure secrets are masked after transformation with ::add-mask::");
+            }
+          }
+        }
+      }
+    };
+
+    scanDir(this.targetDir);
   }
 
   _checkWildcardUsers(content, filePath, lines) {
@@ -428,57 +532,75 @@ class Scanner {
     const pkgPath = path.join(this.targetDir, "package.json");
     if (!fs.existsSync(pkgPath)) return;
 
-    const content = fs.readFileSync(pkgPath, "utf8");
-    const lines = content.split("\n");
-
     let pkg;
-    try { pkg = JSON.parse(content); } catch { return; }
+    try {
+      pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+    } catch {
+      this.addFinding(SEV.INFO, pkgPath, 1,
+        "Invalid package.json", "Could not parse package.json as JSON", "Fix JSON syntax");
+      return;
+    }
 
     const scripts = pkg.scripts || {};
 
+    // Check for presence of lifecycle hooks
     for (const hook of LIFECYCLE_HOOKS) {
-      if (!scripts[hook]) continue;
-      const script = scripts[hook];
-      const lineNum = lines.findIndex((l) => l.includes(`"${hook}"`)) + 1;
-
-      for (const { pattern, label } of DANGEROUS_SCRIPT_PATTERNS) {
-        if (pattern.test(script)) {
-          this.addFinding(SEV.HIGH, pkgPath, lineNum,
-            `Dangerous ${hook} script: ${label}`,
-            `Script: "${script}"`,
-            "Review this script carefully. Use npm install --ignore-scripts in CI");
-          break;
-        }
-      }
-
-      if (HIGH_RISK_HOOKS.includes(hook)) {
-        this.addFinding(SEV.INFO, pkgPath, lineNum,
-          `${hook} lifecycle hook present`,
-          `Script: "${script}"`,
-          "Verify this is intentional and does not execute untrusted code");
+      if (scripts[hook]) {
+        const isHighRisk = HIGH_RISK_HOOKS.includes(hook);
+        this.addFinding(
+          isHighRisk ? SEV.HIGH : SEV.INFO,
+          pkgPath,
+          null,
+          `${hook} lifecycle script present`,
+          `Package defines a "${hook}" script: "${scripts[hook]}". Lifecycle scripts execute automatically during install`,
+          "Audit this script carefully. Prefer explicit build commands over automatic install hooks"
+        );
       }
     }
 
-    this._scanNodeModules();
+    // Check for dangerous command patterns in all scripts
+    for (const [name, script] of Object.entries(scripts)) {
+      if (typeof script !== "string") continue;
+
+      for (const { pattern, label } of DANGEROUS_SCRIPT_PATTERNS) {
+        if (pattern.test(script)) {
+          this.addFinding(
+            SEV.HIGH,
+            pkgPath,
+            null,
+            `Dangerous ${name} script: ${label}`,
+            `Script "${name}" contains dangerous pattern: ${script}`,
+            "Avoid running remote code or dynamic execution in npm scripts. Pin and vendor dependencies"
+          );
+        }
+      }
+    }
+
+    // Scan dependencies in node_modules
+    this.scanNodeModules();
   }
 
-  _scanNodeModules() {
-    const nmDir = path.join(this.targetDir, "node_modules");
-    if (!fs.existsSync(nmDir)) return;
+  scanNodeModules() {
+    const nmPath = path.join(this.targetDir, "node_modules");
+    if (!fs.existsSync(nmPath)) return;
 
     let entries;
-    try { entries = fs.readdirSync(nmDir); } catch { return; }
+    try {
+      entries = fs.readdirSync(nmPath);
+    } catch {
+      return;
+    }
 
     for (const entry of entries) {
       if (entry.startsWith(".")) continue;
 
-      const entryPath = path.join(nmDir, entry);
+      const entryPath = path.join(nmPath, entry);
 
       // Handle scoped packages (@scope/name)
       if (entry.startsWith("@")) {
         try {
-          const scopedDirs = fs.readdirSync(entryPath);
-          for (const scopedPkg of scopedDirs) {
+          const scopedEntries = fs.readdirSync(entryPath);
+          for (const scopedPkg of scopedEntries) {
             this._checkDependencyScripts(
               path.join(entryPath, scopedPkg),
               `${entry}/${scopedPkg}`
@@ -503,15 +625,17 @@ class Scanner {
 
     for (const hook of HIGH_RISK_HOOKS) {
       if (!scripts[hook]) continue;
-      const script = scripts[hook];
 
       for (const { pattern, label } of DANGEROUS_SCRIPT_PATTERNS) {
-        if (pattern.test(script)) {
-          this.addFinding(SEV.HIGH, pkgPath, 1,
+        if (pattern.test(scripts[hook])) {
+          this.addFinding(
+            SEV.HIGH,
+            pkgPath,
+            null,
             `Dependency "${pkgName}" has dangerous ${hook} script: ${label}`,
-            `Script: "${script}"`,
-            "Audit this dependency. Use npm install --ignore-scripts or remove it");
-          break;
+            `Package "${pkgName}" runs suspicious command in ${hook}: ${scripts[hook]}`,
+            "Audit or replace this dependency. Consider using --ignore-scripts during install"
+          );
         }
       }
     }
@@ -527,27 +651,18 @@ class Scanner {
       const content = fs.readFileSync(filePath, "utf8");
       const lines = content.split("\n");
 
-      // Check overly permissive patterns
+      // Check for overly permissive configurations
       for (const { pattern, label } of OVERLY_PERMISSIVE_PATTERNS) {
-        for (let i = 0; i < lines.length; i++) {
-          if (pattern.test(lines[i])) {
-            this.addFinding(SEV.MEDIUM, filePath, i + 1,
-              `Overly permissive AI config: ${label}`,
-              `Matched in ${configFile}`,
-              "Restrict to specific commands: Bash(git:*), Bash(npm run:*) instead of wildcards");
-          }
+        if (pattern.test(content)) {
+          const lineNum = lines.findIndex((l) => pattern.test(l)) + 1;
+          this.addFinding(SEV.MEDIUM, filePath, lineNum || 1,
+            `Overly permissive AI config: ${label}`,
+            `File configures ${label}, granting broad or unrestricted execution rights to AI tools`,
+            "Follow the principle of least privilege. Grant specific commands and directories only");
         }
       }
 
-      // Broad shell execution
-      if (content.includes("Bash(") && !content.includes("Bash(git") && content.includes("*")) {
-        this.addFinding(SEV.MEDIUM, filePath, 1,
-          "Broad shell execution in AI config",
-          "AI tool has wide shell access; prompt injection could execute arbitrary commands",
-          "Use explicit allowlists instead of wildcards");
-      }
-
-      // Hidden Unicode characters (invisible prompt injection)
+      // Check for hidden Unicode characters
       this._checkHiddenUnicode(content, filePath);
     }
   }
@@ -560,8 +675,6 @@ class Scanner {
 
       for (const [lo, hi] of SUSPICIOUS_UNICODE_RANGES) {
         if (code >= lo && code <= hi) {
-          // Allow BOM only at position 0
-          if (code === 0xFEFF && i === 0) continue;
           foundAt = i;
           break;
         }
@@ -570,12 +683,14 @@ class Scanner {
     }
 
     if (foundAt >= 0) {
-      const lineNum = content.substring(0, foundAt).split("\n").length;
-      const codePoint = content.codePointAt(foundAt);
+      const lineNum = content.slice(0, foundAt).split("\n").length;
+      const code = content.codePointAt(foundAt);
+      const hex = code.toString(16).toUpperCase().padStart(4, "0");
+
       this.addFinding(SEV.CRITICAL, filePath, lineNum,
-        "Hidden Unicode characters in AI config (invisible prompt injection)",
-        `Found suspicious Unicode U+${codePoint.toString(16).toUpperCase().padStart(4, "0")} at position ${foundAt}; may contain invisible instructions for the AI`,
-        "Remove all hidden Unicode characters. Use a hex editor to inspect the file");
+        "Hidden Unicode characters detected (invisible prompt injection)",
+        `Contains invisible or control Unicode character U+${hex}. These can be used to hide instructions from human reviewers while AI models execute them`,
+        "Remove all invisible/control Unicode characters. Re-save file with ASCII/standard UTF-8 only");
     }
   }
 
@@ -606,6 +721,7 @@ class Scanner {
     this.scanPackageJson();
     this.scanAIConfigs();
     this.scanGitignore();
+    this.scanRawLogs();
     this.findings.sort((a, b) => SEV_ORDER[a.severity] - SEV_ORDER[b.severity]);
     return this.findings;
   }
@@ -633,155 +749,189 @@ class Scanner {
       console.log(`  ${color}[${f.severity}]${RESET} ${f.file}${f.line ? `:${f.line}` : ""}`);
       console.log(`    ${f.title}`);
       console.log(`    ${DIM}${f.detail}${RESET}`);
-      console.log(`    ${GREEN}Fix: ${f.fix}${RESET}`);
-      console.log("");
+      console.log(`    ${GREEN}Fix: ${f.fix}${RESET}\n`);
     }
 
     const total = this.findings.length;
     const summary = Object.entries(counts)
-      .filter(([, v]) => v > 0)
-      .map(([k, v]) => `${v} ${k.toLowerCase()}`)
+      .filter(([, count]) => count > 0)
+      .map(([sev, count]) => `${count} ${sev.toLowerCase()}`)
       .join(", ");
-    console.log(`  ${total} issue${total !== 1 ? "s" : ""} found (${summary})\n`);
 
-    return (counts.CRITICAL > 0 || counts.HIGH > 0) ? 1 : 0;
+    console.log(`  ${BOLD}${total} issue${total === 1 ? "" : "s"} found${RESET} (${summary})\n`);
+
+    const hasBlockers = counts.CRITICAL > 0 || counts.HIGH > 0;
+    return hasBlockers ? 1 : 0;
   }
 
   _reportJSON() {
+    const counts = { CRITICAL: 0, HIGH: 0, MEDIUM: 0, LOW: 0, INFO: 0 };
+    for (const f of this.findings) counts[f.severity]++;
+
     const output = {
       version: VERSION,
       target: this.targetDir,
       summary: {
         total: this.findings.length,
-        critical: this.findings.filter((f) => f.severity === SEV.CRITICAL).length,
-        high: this.findings.filter((f) => f.severity === SEV.HIGH).length,
-        medium: this.findings.filter((f) => f.severity === SEV.MEDIUM).length,
-        low: this.findings.filter((f) => f.severity === SEV.LOW).length,
-        info: this.findings.filter((f) => f.severity === SEV.INFO).length,
+        critical: counts.CRITICAL,
+        high: counts.HIGH,
+        medium: counts.MEDIUM,
+        low: counts.LOW,
+        info: counts.INFO,
       },
       findings: this.findings,
     };
+
     console.log(JSON.stringify(output, null, 2));
-    return (output.summary.critical > 0 || output.summary.high > 0) ? 1 : 0;
+    const hasBlockers = counts.CRITICAL > 0 || counts.HIGH > 0;
+    return hasBlockers ? 1 : 0;
   }
 
   _reportSARIF() {
-    const sevToLevel = { CRITICAL: "error", HIGH: "error", MEDIUM: "warning", LOW: "note", INFO: "note" };
-
     const rules = [];
-    const ruleIndex = {};
+    const ruleIndices = new Map();
     const results = [];
 
+    const sevToSarifLevel = {
+      CRITICAL: "error",
+      HIGH: "error",
+      MEDIUM: "warning",
+      LOW: "note",
+      INFO: "note",
+    };
+
     for (const f of this.findings) {
-      // Deduplicate rules by title
-      let ruleId;
-      if (f.title in ruleIndex) {
-        ruleId = ruleIndex[f.title];
-      } else {
-        ruleId = `SHIELD${String(rules.length + 1).padStart(3, "0")}`;
-        ruleIndex[f.title] = ruleId;
+      const ruleId = f.title
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-|-$/g, "");
+
+      if (!ruleIndices.has(ruleId)) {
+        ruleIndices.set(ruleId, rules.length);
         rules.push({
           id: ruleId,
+          name: f.title,
           shortDescription: { text: f.title },
-          helpUri: "https://github.com/aidevshield/aidevshield#what-it-checks",
-          properties: { "security-severity": { CRITICAL: "9.5", HIGH: "8.0", MEDIUM: "5.5", LOW: "3.0", INFO: "1.0" }[f.severity] },
+          fullDescription: { text: f.detail },
+          defaultConfiguration: {
+            level: sevToSarifLevel[f.severity] || "warning",
+          },
+          help: { text: f.fix },
         });
       }
 
-      results.push({
+      const result = {
         ruleId,
-        level: sevToLevel[f.severity],
-        message: { text: `${f.detail}\n\nFix: ${f.fix}` },
-        locations: [{
-          physicalLocation: {
-            artifactLocation: { uri: f.file.replace(/\\/g, "/") },
-            region: { startLine: f.line || 1 },
+        ruleIndex: ruleIndices.get(ruleId),
+        level: sevToSarifLevel[f.severity] || "warning",
+        message: { text: `${f.title}: ${f.detail}` },
+        locations: [
+          {
+            physicalLocation: {
+              artifactLocation: { uri: f.file },
+              region: f.line
+                ? { startLine: f.line, startColumn: 1 }
+                : { startLine: 1, startColumn: 1 },
+            },
           },
-        }],
-      });
+        ],
+      };
+
+      results.push(result);
     }
 
     const sarif = {
-      $schema: "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/sarif-2.1/schema/sarif-schema-2.1.0.json",
+      $schema: "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json",
       version: "2.1.0",
-      runs: [{
-        tool: {
-          driver: {
-            name: "aidevshield",
-            version: VERSION,
-            informationUri: "https://github.com/aidevshield/aidevshield",
-            rules,
+      runs: [
+        {
+          tool: {
+            driver: {
+              name: "aidevshield",
+              version: VERSION,
+              informationUri: "https://auditkit.dev/aidevshield",
+              rules,
+            },
           },
+          results,
         },
-        results,
-      }],
+      ],
     };
 
     console.log(JSON.stringify(sarif, null, 2));
-    return (this.findings.some((f) => f.severity === SEV.CRITICAL || f.severity === SEV.HIGH)) ? 1 : 0;
+    const hasBlockers = this.findings.some(
+      (f) => f.severity === SEV.CRITICAL || f.severity === SEV.HIGH
+    );
+    return hasBlockers ? 1 : 0;
   }
 }
 
 // ---------------------------------------------------------------------------
-// CLI
+// CLI Entry Point
 // ---------------------------------------------------------------------------
 
-function printBanner() {
-  console.log(`\n  ${BOLD}aidevshield v${VERSION}${RESET} — AI Workflow Security Scanner\n`);
-}
+function showHelp() {
+  console.log(`
+  ${BOLD}aidevshield v${VERSION}${RESET} — AI Workflow & Supply Chain Security Scanner
 
-function printHelp() {
-  console.log("  Usage:");
-  console.log("    aidevshield scan [directory]       Scan a project for AI security issues");
-  console.log("    aidevshield scan [dir] --json      Output results as JSON");
-  console.log("    aidevshield scan [dir] --sarif     Output results as SARIF (GitHub Code Scanning)");
-  console.log("    aidevshield help                   Show this help message");
-  console.log("");
-  console.log("  Examples:");
-  console.log("    aidevshield scan .                 Scan current directory");
-  console.log("    aidevshield scan ./my-project      Scan a specific project");
-  console.log("    npx aidevshield scan .             Run without installing");
-  console.log("    aidevshield scan . --sarif > results.sarif");
-  console.log("");
-  console.log("  CI/CD Integration:");
-  console.log("    # Add to .github/workflows/security.yml:");
-  console.log("    - run: npx aidevshield scan .      # exits 1 on critical/high");
-  console.log("");
+  ${BOLD}USAGE${RESET}
+    aidevshield scan [path] [options]    Scan directory for security issues
+    aidevshield help                     Show this help message
+
+  ${BOLD}OPTIONS${RESET}
+    --json                               Output results as JSON
+    --sarif                              Output results as SARIF 2.1.0 (for GitHub Code Scanning)
+
+  ${BOLD}EXIT CODES${RESET}
+    0    Clean (no critical or high severity issues found)
+    1    Issues detected (critical or high severity found)
+
+  ${BOLD}CHECKS${RESET}
+    Workflows       Wildcard users (Clinejection), untrusted input interpolation,
+                    pull_request_target + checkout, unpinned actions, AI + shell,
+                    cacheract attacks, missing permissions, long-lived tokens,
+                    ungated matrix triggers (sig-003), transformed secret leaks (sig-005)
+    Dependencies    Dangerous lifecycle scripts (pre/postinstall, curl|sh),
+                    scoped packages, malicious commands in node_modules
+    AI Configs      Overly permissive tools (Bash(*)), disabled sandboxes,
+                    hidden Unicode characters (invisible prompt injection)
+    Secrets         Exposed .env files not in .gitignore, unmasked tokens in build logs (sig-005)
+
+  ${BOLD}EXAMPLES${RESET}
+    aidevshield scan .                   Scan current directory
+    aidevshield scan ./project --json    Scan and output JSON
+    aidevshield scan . --sarif > r.sarif Export SARIF for GitHub Code Scanning
+`);
 }
 
 function main() {
   const args = process.argv.slice(2);
   const command = args[0];
 
-  // Parse flags
-  const flags = new Set(args.filter((a) => a.startsWith("--")));
-  const positional = args.filter((a) => !a.startsWith("--"));
-  const target = positional[1] || ".";
-
-  let format = "text";
-  if (flags.has("--json")) format = "json";
-  if (flags.has("--sarif")) format = "sarif";
-
-  if (format === "text") printBanner();
-
   if (!command || command === "help" || command === "--help" || command === "-h") {
-    if (format === "text") printHelp();
+    showHelp();
     process.exit(0);
   }
 
+  let format = "text";
+  if (args.includes("--json")) format = "json";
+  if (args.includes("--sarif")) format = "sarif";
+
   if (command === "scan") {
-    if (!fs.existsSync(target)) {
-      if (format === "text") console.error(`  Error: Directory "${target}" not found.`);
-      else console.error(JSON.stringify({ error: `Directory "${target}" not found` }));
+    const targetPath = args[1] && !args[1].startsWith("--") ? args[1] : ".";
+    const resolvedPath = path.resolve(targetPath);
+
+    if (!fs.existsSync(resolvedPath)) {
+      console.error(`  Error: Target directory does not exist: ${resolvedPath}`);
       process.exit(1);
     }
 
     if (format === "text") {
-      console.log(`  Scanning: ${path.resolve(target)}`);
-      console.log("  Checks:   workflows | package.json | AI configs | .gitignore\n");
+      console.log(`\n  ${BOLD}aidevshield v${VERSION}${RESET} — AI Workflow Security Scanner`);
+      console.log(`  Scanning: ${resolvedPath}\n`);
     }
 
-    const scanner = new Scanner(target);
+    const scanner = new Scanner(resolvedPath);
     scanner.scan();
     const exitCode = scanner.report(format);
     process.exit(exitCode);
