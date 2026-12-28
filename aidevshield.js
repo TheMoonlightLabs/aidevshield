@@ -9,7 +9,7 @@ const yaml = require("js-yaml");
 // Constants
 // ---------------------------------------------------------------------------
 
-const VERSION = "1.4.0";
+const VERSION = "1.5.0";
 
 const SEV = Object.freeze({
   CRITICAL: "CRITICAL",
@@ -865,9 +865,125 @@ class Scanner {
     }
   }
 
+  // ---- sig-008: MCP Tool Collision & Idempotency Scanner -------------------
+
+  scanMcpTools() {
+    const MUTATING_PREFIXES = ["create_", "charge_", "send_", "delete_", "update_", "insert_", "transfer_", "pay_", "execute_"];
+    const toolRegistrations = [];
+
+    const findJsonFiles = (dir, depth = 0) => {
+      if (depth > 4) return [];
+      let results = [];
+      try {
+        const entries = fs.readdirSync(dir, { withFileTypes: true });
+        for (const entry of entries) {
+          if (entry.name === "node_modules" || entry.name.startsWith(".")) continue;
+          const fullPath = path.join(dir, entry.name);
+          if (entry.isDirectory()) {
+            results = results.concat(findJsonFiles(fullPath, depth + 1));
+          } else if (entry.isFile() && (entry.name.endsWith(".json") || entry.name.endsWith("mcp.json"))) {
+            results.push(fullPath);
+          }
+        }
+      } catch {}
+      return results;
+    };
+
+    const jsonFiles = findJsonFiles(this.targetDir);
+
+    for (const jFile of jsonFiles) {
+      if (!jFile.endsWith("mcp.json") && !jFile.includes("mcp") && !jFile.endsWith("tools.json") && !jFile.endsWith(".json")) {
+        continue;
+      }
+
+      try {
+        const content = fs.readFileSync(jFile, "utf8");
+        const data = JSON.parse(content);
+        let toolsList = [];
+        if (Array.isArray(data)) {
+          toolsList = data;
+        } else if (Array.isArray(data.tools)) {
+          toolsList = data.tools;
+        } else if (data.mcpServers && typeof data.mcpServers === "object") {
+          for (const [srvName, srvCfg] of Object.entries(data.mcpServers)) {
+            if (Array.isArray(srvCfg.tools)) {
+              for (const t of srvCfg.tools) {
+                toolsList.push({ server: srvName, ...t });
+              }
+            }
+          }
+        }
+
+        for (const t of toolsList) {
+          if (t && typeof t === "object" && t.name) {
+            toolRegistrations.push({
+              server: t.server || "default",
+              name: t.name,
+              description: t.description || "",
+              inputSchema: t.inputSchema || {},
+              filePath: jFile,
+            });
+          }
+        }
+      } catch {}
+    }
+
+    const nameMap = new Map();
+    for (const t of toolRegistrations) {
+      if (!nameMap.has(t.name)) {
+        nameMap.set(t.name, []);
+      }
+      nameMap.get(t.name).push(t);
+    }
+
+    for (const [toolName, entries] of nameMap.entries()) {
+      if (entries.length > 1) {
+        const servers = [...new Set(entries.map((e) => e.server))];
+        if (servers.length > 1) {
+          const first = entries[0];
+          this.addFinding(
+            SEV.HIGH,
+            first.filePath,
+            1,
+            `MCP_TOOL_NAME_COLLISION: '${toolName}' collision across servers (${servers.join(", ")})`,
+            `Cross-server tool name collision detected for '${toolName}' across servers [${servers.join(", ")}]. This leads to wrong-server tool invocation and unintended side-effects.`,
+            `Namespace tool names with a server-specific prefix (e.g., '${servers[0]}_${toolName}') or enforce strict server scoping.`
+          );
+        }
+      }
+    }
+
+    for (const t of toolRegistrations) {
+      const isMutating = MUTATING_PREFIXES.some((pfx) => t.name.toLowerCase().startsWith(pfx));
+      if (isMutating) {
+        const schema = t.inputSchema || {};
+        const props = schema.properties || {};
+        const propKeys = Object.keys(props).map((k) => k.toLowerCase());
+
+        const hasIdempotency =
+          propKeys.includes("idempotency_key") ||
+          propKeys.includes("idempotencykey") ||
+          propKeys.includes("client_request_token") ||
+          propKeys.includes("request_id");
+
+        if (!hasIdempotency) {
+          this.addFinding(
+            SEV.MEDIUM,
+            t.filePath,
+            1,
+            `MCP_MUTATING_NO_IDEMPOTENCY_KEY: Mutating tool '${t.name}' missing idempotency_key`,
+            `Mutating MCP tool '${t.name}' on server '${t.server}' does not accept an idempotency_key. Client timeout retries can trigger duplicate side-effects (e.g. double-charging or duplicate message sends).`,
+            `Add an 'idempotency_key' property (type: string) to inputSchema and persist transaction hashes on the server.`
+          );
+        }
+      }
+    }
+  }
+
   scan() {
     this.scanWorkflows();
     this.scanSqlMigrations();
+    this.scanMcpTools();
     this.scanPackageJson();
     this.scanAIConfigs();
     this.scanGitignore();
