@@ -9,7 +9,7 @@ const yaml = require("js-yaml");
 // Constants
 // ---------------------------------------------------------------------------
 
-const VERSION = "1.3.0";
+const VERSION = "1.4.0";
 
 const SEV = Object.freeze({
   CRITICAL: "CRITICAL",
@@ -532,75 +532,57 @@ class Scanner {
     const pkgPath = path.join(this.targetDir, "package.json");
     if (!fs.existsSync(pkgPath)) return;
 
+    const content = fs.readFileSync(pkgPath, "utf8");
+    const lines = content.split("\n");
+
     let pkg;
-    try {
-      pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
-    } catch {
-      this.addFinding(SEV.INFO, pkgPath, 1,
-        "Invalid package.json", "Could not parse package.json as JSON", "Fix JSON syntax");
-      return;
-    }
+    try { pkg = JSON.parse(content); } catch { return; }
 
     const scripts = pkg.scripts || {};
 
-    // Check for presence of lifecycle hooks
     for (const hook of LIFECYCLE_HOOKS) {
-      if (scripts[hook]) {
-        const isHighRisk = HIGH_RISK_HOOKS.includes(hook);
-        this.addFinding(
-          isHighRisk ? SEV.HIGH : SEV.INFO,
-          pkgPath,
-          null,
-          `${hook} lifecycle script present`,
-          `Package defines a "${hook}" script: "${scripts[hook]}". Lifecycle scripts execute automatically during install`,
-          "Audit this script carefully. Prefer explicit build commands over automatic install hooks"
-        );
-      }
-    }
-
-    // Check for dangerous command patterns in all scripts
-    for (const [name, script] of Object.entries(scripts)) {
-      if (typeof script !== "string") continue;
+      if (!scripts[hook]) continue;
+      const script = scripts[hook];
+      const lineNum = lines.findIndex((l) => l.includes(`"${hook}"`)) + 1;
 
       for (const { pattern, label } of DANGEROUS_SCRIPT_PATTERNS) {
         if (pattern.test(script)) {
-          this.addFinding(
-            SEV.HIGH,
-            pkgPath,
-            null,
-            `Dangerous ${name} script: ${label}`,
-            `Script "${name}" contains dangerous pattern: ${script}`,
-            "Avoid running remote code or dynamic execution in npm scripts. Pin and vendor dependencies"
-          );
+          this.addFinding(SEV.HIGH, pkgPath, lineNum,
+            `Dangerous ${hook} script: ${label}`,
+            `Script: "${script}"`,
+            "Review this script carefully. Use npm install --ignore-scripts in CI");
+          break;
         }
+      }
+
+      if (HIGH_RISK_HOOKS.includes(hook)) {
+        this.addFinding(SEV.INFO, pkgPath, lineNum,
+          `${hook} lifecycle hook present`,
+          `Script: "${script}"`,
+          "Verify this is intentional and does not execute untrusted code");
       }
     }
 
-    // Scan dependencies in node_modules
-    this.scanNodeModules();
+    this._scanNodeModules();
   }
 
-  scanNodeModules() {
-    const nmPath = path.join(this.targetDir, "node_modules");
-    if (!fs.existsSync(nmPath)) return;
+  _scanNodeModules() {
+    const nmDir = path.join(this.targetDir, "node_modules");
+    if (!fs.existsSync(nmDir)) return;
 
     let entries;
-    try {
-      entries = fs.readdirSync(nmPath);
-    } catch {
-      return;
-    }
+    try { entries = fs.readdirSync(nmDir); } catch { return; }
 
     for (const entry of entries) {
       if (entry.startsWith(".")) continue;
 
-      const entryPath = path.join(nmPath, entry);
+      const entryPath = path.join(nmDir, entry);
 
       // Handle scoped packages (@scope/name)
       if (entry.startsWith("@")) {
         try {
-          const scopedEntries = fs.readdirSync(entryPath);
-          for (const scopedPkg of scopedEntries) {
+          const scopedDirs = fs.readdirSync(entryPath);
+          for (const scopedPkg of scopedDirs) {
             this._checkDependencyScripts(
               path.join(entryPath, scopedPkg),
               `${entry}/${scopedPkg}`
@@ -625,17 +607,15 @@ class Scanner {
 
     for (const hook of HIGH_RISK_HOOKS) {
       if (!scripts[hook]) continue;
+      const script = scripts[hook];
 
       for (const { pattern, label } of DANGEROUS_SCRIPT_PATTERNS) {
-        if (pattern.test(scripts[hook])) {
-          this.addFinding(
-            SEV.HIGH,
-            pkgPath,
-            null,
+        if (pattern.test(script)) {
+          this.addFinding(SEV.HIGH, pkgPath, 1,
             `Dependency "${pkgName}" has dangerous ${hook} script: ${label}`,
-            `Package "${pkgName}" runs suspicious command in ${hook}: ${scripts[hook]}`,
-            "Audit or replace this dependency. Consider using --ignore-scripts during install"
-          );
+            `Script: "${script}"`,
+            "Audit this dependency. Use npm install --ignore-scripts or remove it");
+          break;
         }
       }
     }
@@ -651,18 +631,27 @@ class Scanner {
       const content = fs.readFileSync(filePath, "utf8");
       const lines = content.split("\n");
 
-      // Check for overly permissive configurations
+      // Check overly permissive patterns
       for (const { pattern, label } of OVERLY_PERMISSIVE_PATTERNS) {
-        if (pattern.test(content)) {
-          const lineNum = lines.findIndex((l) => pattern.test(l)) + 1;
-          this.addFinding(SEV.MEDIUM, filePath, lineNum || 1,
-            `Overly permissive AI config: ${label}`,
-            `File configures ${label}, granting broad or unrestricted execution rights to AI tools`,
-            "Follow the principle of least privilege. Grant specific commands and directories only");
+        for (let i = 0; i < lines.length; i++) {
+          if (pattern.test(lines[i])) {
+            this.addFinding(SEV.MEDIUM, filePath, i + 1,
+              `Overly permissive AI config: ${label}`,
+              `Matched in ${configFile}`,
+              "Restrict to specific commands: Bash(git:*), Bash(npm run:*) instead of wildcards");
+          }
         }
       }
 
-      // Check for hidden Unicode characters
+      // Broad shell execution
+      if (content.includes("Bash(") && !content.includes("Bash(git") && content.includes("*")) {
+        this.addFinding(SEV.MEDIUM, filePath, 1,
+          "Broad shell execution in AI config",
+          "AI tool has wide shell access; prompt injection could execute arbitrary commands",
+          "Use explicit allowlists instead of wildcards");
+      }
+
+      // Hidden Unicode characters (invisible prompt injection)
       this._checkHiddenUnicode(content, filePath);
     }
   }
@@ -675,6 +664,8 @@ class Scanner {
 
       for (const [lo, hi] of SUSPICIOUS_UNICODE_RANGES) {
         if (code >= lo && code <= hi) {
+          // Allow BOM only at position 0
+          if (code === 0xFEFF && i === 0) continue;
           foundAt = i;
           break;
         }
@@ -683,14 +674,12 @@ class Scanner {
     }
 
     if (foundAt >= 0) {
-      const lineNum = content.slice(0, foundAt).split("\n").length;
-      const code = content.codePointAt(foundAt);
-      const hex = code.toString(16).toUpperCase().padStart(4, "0");
-
+      const lineNum = content.substring(0, foundAt).split("\n").length;
+      const codePoint = content.codePointAt(foundAt);
       this.addFinding(SEV.CRITICAL, filePath, lineNum,
-        "Hidden Unicode characters detected (invisible prompt injection)",
-        `Contains invisible or control Unicode character U+${hex}. These can be used to hide instructions from human reviewers while AI models execute them`,
-        "Remove all invisible/control Unicode characters. Re-save file with ASCII/standard UTF-8 only");
+        "Hidden Unicode characters in AI config (invisible prompt injection)",
+        `Found suspicious Unicode U+${codePoint.toString(16).toUpperCase().padStart(4, "0")} at position ${foundAt}; may contain invisible instructions for the AI`,
+        "Remove all hidden Unicode characters. Use a hex editor to inspect the file");
     }
   }
 
@@ -716,8 +705,169 @@ class Scanner {
 
   // ---- Orchestrator -------------------------------------------------------
 
+
+  // ---- sig-007: Postgres PII Masking Drift Scanner -------------------------
+
+  scanSqlMigrations() {
+    // Searches for SQL migration files (.sql) and masking manifests (greenmask.ya?ml, anonymizer.ya?ml, or masking-manifest.json)
+    const PII_NAME_PATTERNS = [
+      /iban/i,
+      /phone(?:_number)?/i,
+      /ssn|social_security/i,
+      /email/i,
+      /credit_card|card_number|cvv/i,
+      /passport/i,
+      /date_of_birth|dob/i,
+      /full_name|first_name|last_name/i,
+      /address|zip_code|postal_code/i,
+      /tax_id/i,
+      /national_id/i,
+    ];
+
+    function normalizeIdentifier(raw) {
+      if (!raw) return "";
+      let clean = raw.trim();
+      if ((clean.startsWith('"') && clean.endsWith('"')) || (clean.startsWith('`') && clean.endsWith('`'))) {
+        clean = clean.slice(1, -1);
+      }
+      return clean.toLowerCase();
+    }
+
+    function parseTableAndColumn(rawTable, rawColumn) {
+      let table = normalizeIdentifier(rawTable);
+      if (table.includes(".")) {
+        const parts = table.split(".");
+        table = parts[parts.length - 1];
+      }
+      const column = normalizeIdentifier(rawColumn);
+      return { table, column, fullKey: `${table}.${column}` };
+    }
+
+    // Find masking manifests
+    const manifestFiles = [
+      "greenmask.yaml", "greenmask.yml",
+      "anonymizer.yaml", "anonymizer.yml",
+      "masking-manifest.json", "masking.json"
+    ];
+
+    let manifestColumns = new Set();
+    let hasManifest = false;
+
+    for (const mName of manifestFiles) {
+      const mPath = path.join(this.targetDir, mName);
+      if (fs.existsSync(mPath)) {
+        hasManifest = true;
+        try {
+          const mContent = fs.readFileSync(mPath, "utf8");
+          if (mName.endsWith(".json")) {
+            const data = JSON.parse(mContent);
+            const cols = Array.isArray(data) ? data : (data.masking_manifest_columns || data.columns || []);
+            for (const c of cols) manifestColumns.add(c.toLowerCase().trim());
+          } else {
+            const doc = yaml.load(mContent);
+            if (doc && typeof doc === "object") {
+              // Extract columns from greenmask / anon format
+              if (Array.isArray(doc.columns)) {
+                for (const c of doc.columns) manifestColumns.add(c.toLowerCase().trim());
+              }
+              if (Array.isArray(doc.tables)) {
+                for (const t of doc.tables) {
+                  if (t.name && Array.isArray(t.columns)) {
+                    for (const c of t.columns) {
+                      const cName = typeof c === "string" ? c : c.name;
+                      if (cName) manifestColumns.add(`${t.name.toLowerCase()}.${cName.toLowerCase()}`);
+                    }
+                  }
+                }
+              }
+            }
+          }
+        } catch {
+          // ignore parse errors
+        }
+      }
+    }
+
+    // Find SQL migration files
+    const findSqlFiles = (dir, depth = 0) => {
+      if (depth > 4) return [];
+      let results = [];
+      try {
+        const entries = fs.readdirSync(dir, { withFileTypes: true });
+        for (const entry of entries) {
+          if (entry.name === "node_modules" || entry.name.startsWith(".")) continue;
+          const fullPath = path.join(dir, entry.name);
+          if (entry.isDirectory()) {
+            results = results.concat(findSqlFiles(fullPath, depth + 1));
+          } else if (entry.isFile() && entry.name.endsWith(".sql")) {
+            results.push(fullPath);
+          }
+        }
+      } catch {}
+      return results;
+    };
+
+    const sqlFiles = findSqlFiles(this.targetDir);
+
+    for (const sqlFile of sqlFiles) {
+      let content;
+      try { content = fs.readFileSync(sqlFile, "utf8"); } catch { continue; }
+      const lines = content.split("\n");
+
+      // Check ALTER TABLE ... ADD COLUMN
+      const alterRegex = /ALTER\s+TABLE\s+(?:ONLY\s+)?([^\s;(]+)\s+ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?([^\s,;()]+)\s+([^,;]+)/gi;
+      let match;
+      while ((match = alterRegex.exec(content)) !== null) {
+        const rawTable = match[1];
+        const rawCol = match[2];
+        const { table, column, fullKey } = parseTableAndColumn(rawTable, rawCol);
+
+        const isPii = PII_NAME_PATTERNS.some((p) => p.test(column));
+        if (isPii) {
+          const isMasked = manifestColumns.has(fullKey) || manifestColumns.has(column);
+          if (!isMasked) {
+            const lineNum = lines.findIndex((l) => l.includes(match[0].slice(0, 30)) || l.includes(rawCol)) + 1;
+            this.addFinding(
+              SEV.HIGH,
+              sqlFile,
+              lineNum || 1,
+              `Unmasked PII column in SQL migration (sig-007): ${fullKey}`,
+              `Column "${fullKey}" contains sensitive PII but is not registered in Greenmask/anon manifest`,
+              `Register "${fullKey}" in greenmask.yml or anonymizer.yml before AI agents query Postgres`
+            );
+          }
+        }
+      }
+
+      // Check RENAME COLUMN
+      const renameRegex = /ALTER\s+TABLE\s+(?:ONLY\s+)?([^\s;(]+)\s+RENAME\s+(?:COLUMN\s+)?([^\s]+)\s+TO\s+([^\s,;()]+)/gi;
+      while ((match = renameRegex.exec(content)) !== null) {
+        const rawTable = match[1];
+        const rawCol = match[3];
+        const { table, column, fullKey } = parseTableAndColumn(rawTable, rawCol);
+
+        const isPii = PII_NAME_PATTERNS.some((p) => p.test(column));
+        if (isPii) {
+          const isMasked = manifestColumns.has(fullKey) || manifestColumns.has(column);
+          if (!isMasked) {
+            const lineNum = lines.findIndex((l) => l.includes(rawCol)) + 1;
+            this.addFinding(
+              SEV.HIGH,
+              sqlFile,
+              lineNum || 1,
+              `Unmasked PII column in SQL migration (sig-007): ${fullKey}`,
+              `Renamed column "${fullKey}" contains sensitive PII but is not registered in Greenmask/anon manifest`,
+              `Register "${fullKey}" in greenmask.yml or anonymizer.yml before AI agents query Postgres`
+            );
+          }
+        }
+      }
+    }
+  }
+
   scan() {
     this.scanWorkflows();
+    this.scanSqlMigrations();
     this.scanPackageJson();
     this.scanAIConfigs();
     this.scanGitignore();
@@ -749,189 +899,155 @@ class Scanner {
       console.log(`  ${color}[${f.severity}]${RESET} ${f.file}${f.line ? `:${f.line}` : ""}`);
       console.log(`    ${f.title}`);
       console.log(`    ${DIM}${f.detail}${RESET}`);
-      console.log(`    ${GREEN}Fix: ${f.fix}${RESET}\n`);
+      console.log(`    ${GREEN}Fix: ${f.fix}${RESET}`);
+      console.log("");
     }
 
     const total = this.findings.length;
     const summary = Object.entries(counts)
-      .filter(([, count]) => count > 0)
-      .map(([sev, count]) => `${count} ${sev.toLowerCase()}`)
+      .filter(([, v]) => v > 0)
+      .map(([k, v]) => `${v} ${k.toLowerCase()}`)
       .join(", ");
+    console.log(`  ${total} issue${total !== 1 ? "s" : ""} found (${summary})\n`);
 
-    console.log(`  ${BOLD}${total} issue${total === 1 ? "" : "s"} found${RESET} (${summary})\n`);
-
-    const hasBlockers = counts.CRITICAL > 0 || counts.HIGH > 0;
-    return hasBlockers ? 1 : 0;
+    return (counts.CRITICAL > 0 || counts.HIGH > 0) ? 1 : 0;
   }
 
   _reportJSON() {
-    const counts = { CRITICAL: 0, HIGH: 0, MEDIUM: 0, LOW: 0, INFO: 0 };
-    for (const f of this.findings) counts[f.severity]++;
-
     const output = {
       version: VERSION,
       target: this.targetDir,
       summary: {
         total: this.findings.length,
-        critical: counts.CRITICAL,
-        high: counts.HIGH,
-        medium: counts.MEDIUM,
-        low: counts.LOW,
-        info: counts.INFO,
+        critical: this.findings.filter((f) => f.severity === SEV.CRITICAL).length,
+        high: this.findings.filter((f) => f.severity === SEV.HIGH).length,
+        medium: this.findings.filter((f) => f.severity === SEV.MEDIUM).length,
+        low: this.findings.filter((f) => f.severity === SEV.LOW).length,
+        info: this.findings.filter((f) => f.severity === SEV.INFO).length,
       },
       findings: this.findings,
     };
-
     console.log(JSON.stringify(output, null, 2));
-    const hasBlockers = counts.CRITICAL > 0 || counts.HIGH > 0;
-    return hasBlockers ? 1 : 0;
+    return (output.summary.critical > 0 || output.summary.high > 0) ? 1 : 0;
   }
 
   _reportSARIF() {
+    const sevToLevel = { CRITICAL: "error", HIGH: "error", MEDIUM: "warning", LOW: "note", INFO: "note" };
+
     const rules = [];
-    const ruleIndices = new Map();
+    const ruleIndex = {};
     const results = [];
 
-    const sevToSarifLevel = {
-      CRITICAL: "error",
-      HIGH: "error",
-      MEDIUM: "warning",
-      LOW: "note",
-      INFO: "note",
-    };
-
     for (const f of this.findings) {
-      const ruleId = f.title
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, "-")
-        .replace(/^-|-$/g, "");
-
-      if (!ruleIndices.has(ruleId)) {
-        ruleIndices.set(ruleId, rules.length);
+      // Deduplicate rules by title
+      let ruleId;
+      if (f.title in ruleIndex) {
+        ruleId = ruleIndex[f.title];
+      } else {
+        ruleId = `SHIELD${String(rules.length + 1).padStart(3, "0")}`;
+        ruleIndex[f.title] = ruleId;
         rules.push({
           id: ruleId,
-          name: f.title,
           shortDescription: { text: f.title },
-          fullDescription: { text: f.detail },
-          defaultConfiguration: {
-            level: sevToSarifLevel[f.severity] || "warning",
-          },
-          help: { text: f.fix },
+          helpUri: "https://github.com/aidevshield/aidevshield#what-it-checks",
+          properties: { "security-severity": { CRITICAL: "9.5", HIGH: "8.0", MEDIUM: "5.5", LOW: "3.0", INFO: "1.0" }[f.severity] },
         });
       }
 
-      const result = {
+      results.push({
         ruleId,
-        ruleIndex: ruleIndices.get(ruleId),
-        level: sevToSarifLevel[f.severity] || "warning",
-        message: { text: `${f.title}: ${f.detail}` },
-        locations: [
-          {
-            physicalLocation: {
-              artifactLocation: { uri: f.file },
-              region: f.line
-                ? { startLine: f.line, startColumn: 1 }
-                : { startLine: 1, startColumn: 1 },
-            },
+        level: sevToLevel[f.severity],
+        message: { text: `${f.detail}\n\nFix: ${f.fix}` },
+        locations: [{
+          physicalLocation: {
+            artifactLocation: { uri: f.file.replace(/\\/g, "/") },
+            region: { startLine: f.line || 1 },
           },
-        ],
-      };
-
-      results.push(result);
+        }],
+      });
     }
 
     const sarif = {
-      $schema: "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json",
+      $schema: "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/sarif-2.1/schema/sarif-schema-2.1.0.json",
       version: "2.1.0",
-      runs: [
-        {
-          tool: {
-            driver: {
-              name: "aidevshield",
-              version: VERSION,
-              informationUri: "https://auditkit.dev/aidevshield",
-              rules,
-            },
+      runs: [{
+        tool: {
+          driver: {
+            name: "aidevshield",
+            version: VERSION,
+            informationUri: "https://github.com/aidevshield/aidevshield",
+            rules,
           },
-          results,
         },
-      ],
+        results,
+      }],
     };
 
     console.log(JSON.stringify(sarif, null, 2));
-    const hasBlockers = this.findings.some(
-      (f) => f.severity === SEV.CRITICAL || f.severity === SEV.HIGH
-    );
-    return hasBlockers ? 1 : 0;
+    return (this.findings.some((f) => f.severity === SEV.CRITICAL || f.severity === SEV.HIGH)) ? 1 : 0;
   }
 }
 
 // ---------------------------------------------------------------------------
-// CLI Entry Point
+// CLI
 // ---------------------------------------------------------------------------
 
-function showHelp() {
-  console.log(`
-  ${BOLD}aidevshield v${VERSION}${RESET} — AI Workflow & Supply Chain Security Scanner
+function printBanner() {
+  console.log(`\n  ${BOLD}aidevshield v${VERSION}${RESET} — AI Workflow Security Scanner\n`);
+}
 
-  ${BOLD}USAGE${RESET}
-    aidevshield scan [path] [options]    Scan directory for security issues
-    aidevshield help                     Show this help message
-
-  ${BOLD}OPTIONS${RESET}
-    --json                               Output results as JSON
-    --sarif                              Output results as SARIF 2.1.0 (for GitHub Code Scanning)
-
-  ${BOLD}EXIT CODES${RESET}
-    0    Clean (no critical or high severity issues found)
-    1    Issues detected (critical or high severity found)
-
-  ${BOLD}CHECKS${RESET}
-    Workflows       Wildcard users (Clinejection), untrusted input interpolation,
-                    pull_request_target + checkout, unpinned actions, AI + shell,
-                    cacheract attacks, missing permissions, long-lived tokens,
-                    ungated matrix triggers (sig-003), transformed secret leaks (sig-005)
-    Dependencies    Dangerous lifecycle scripts (pre/postinstall, curl|sh),
-                    scoped packages, malicious commands in node_modules
-    AI Configs      Overly permissive tools (Bash(*)), disabled sandboxes,
-                    hidden Unicode characters (invisible prompt injection)
-    Secrets         Exposed .env files not in .gitignore, unmasked tokens in build logs (sig-005)
-
-  ${BOLD}EXAMPLES${RESET}
-    aidevshield scan .                   Scan current directory
-    aidevshield scan ./project --json    Scan and output JSON
-    aidevshield scan . --sarif > r.sarif Export SARIF for GitHub Code Scanning
-`);
+function printHelp() {
+  console.log("  Usage:");
+  console.log("    aidevshield scan [directory]       Scan a project for AI security issues");
+  console.log("    aidevshield scan [dir] --json      Output results as JSON");
+  console.log("    aidevshield scan [dir] --sarif     Output results as SARIF (GitHub Code Scanning)");
+  console.log("    aidevshield help                   Show this help message");
+  console.log("");
+  console.log("  Examples:");
+  console.log("    aidevshield scan .                 Scan current directory");
+  console.log("    aidevshield scan ./my-project      Scan a specific project");
+  console.log("    npx aidevshield scan .             Run without installing");
+  console.log("    aidevshield scan . --sarif > results.sarif");
+  console.log("");
+  console.log("  CI/CD Integration:");
+  console.log("    # Add to .github/workflows/security.yml:");
+  console.log("    - run: npx aidevshield scan .      # exits 1 on critical/high");
+  console.log("");
 }
 
 function main() {
   const args = process.argv.slice(2);
   const command = args[0];
 
+  // Parse flags
+  const flags = new Set(args.filter((a) => a.startsWith("--")));
+  const positional = args.filter((a) => !a.startsWith("--"));
+  const target = positional[1] || ".";
+
+  let format = "text";
+  if (flags.has("--json")) format = "json";
+  if (flags.has("--sarif")) format = "sarif";
+
+  if (format === "text") printBanner();
+
   if (!command || command === "help" || command === "--help" || command === "-h") {
-    showHelp();
+    if (format === "text") printHelp();
     process.exit(0);
   }
 
-  let format = "text";
-  if (args.includes("--json")) format = "json";
-  if (args.includes("--sarif")) format = "sarif";
-
   if (command === "scan") {
-    const targetPath = args[1] && !args[1].startsWith("--") ? args[1] : ".";
-    const resolvedPath = path.resolve(targetPath);
-
-    if (!fs.existsSync(resolvedPath)) {
-      console.error(`  Error: Target directory does not exist: ${resolvedPath}`);
+    if (!fs.existsSync(target)) {
+      if (format === "text") console.error(`  Error: Directory "${target}" not found.`);
+      else console.error(JSON.stringify({ error: `Directory "${target}" not found` }));
       process.exit(1);
     }
 
     if (format === "text") {
-      console.log(`\n  ${BOLD}aidevshield v${VERSION}${RESET} — AI Workflow Security Scanner`);
-      console.log(`  Scanning: ${resolvedPath}\n`);
+      console.log(`  Scanning: ${path.resolve(target)}`);
+      console.log("  Checks:   workflows | package.json | AI configs | .gitignore\n");
     }
 
-    const scanner = new Scanner(resolvedPath);
+    const scanner = new Scanner(target);
     scanner.scan();
     const exitCode = scanner.report(format);
     process.exit(exitCode);

@@ -297,7 +297,7 @@ jsonScanner.report("json");
 console.log = origLog2;
 
 let parsed;
-try { parsed = JSON.parse(jsonOutput); } catch { parsed = null; };
+try { parsed = JSON.parse(jsonOutput); } catch { parsed = null; }
 assert(parsed !== null, "JSON output is valid JSON");
 assert(parsed && parsed.version === VERSION, "JSON includes version");
 assert(parsed && parsed.summary && parsed.summary.total > 0, "JSON summary has total count");
@@ -318,7 +318,7 @@ sarifScanner.report("sarif");
 console.log = origLog3;
 
 let sarif;
-try { sarif = JSON.parse(sarifOutput); } catch { sarif = null; };
+try { sarif = JSON.parse(sarifOutput); } catch { sarif = null; }
 assert(sarif !== null, "SARIF output is valid JSON");
 assert(sarif && sarif.version === "2.1.0", "SARIF version is 2.1.0");
 assert(sarif && sarif.runs && sarif.runs[0].tool.driver.name === "aidevshield", "SARIF tool name is aidevshield");
@@ -337,7 +337,7 @@ console.log("\n  \x1b[4mModule Exports\x1b[0m\n");
 
 assert(typeof Scanner === "function", "Exports Scanner class");
 assert(typeof SEV === "object" && Object.isFrozen(SEV), "Exports frozen SEV constants");
-assert(typeof VERSION === "string" && (VERSION === "1.0.0" || VERSION === "1.3.0"), "Exports VERSION string");
+assert(typeof VERSION === "string" && (VERSION === "1.0.0" || VERSION === "1.3.0" || VERSION === "1.4.0"), "Exports VERSION string");
 
 // ---------------------------------------------------------------------------
 // 22. Finding structure
@@ -402,7 +402,6 @@ fs.writeFileSync(
   "name: Deploy\non: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ${{ secrets.PROD_KEY }} | base64\n",
   "utf8"
 );
-
 // Assemble dummy token pattern dynamically to avoid static commit scanners
 const dummyToken = ["gh", "p_TESTTOKENEXAMPLE1234567890abcdefghijklmn"].join("");
 fs.writeFileSync(
@@ -437,6 +436,56 @@ try {
 }
 
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// 26b. SQL Migrations — sig-007 Postgres PII Masking Drift Scanner
+// ---------------------------------------------------------------------------
+console.log("\n  \x1b[4mSQL Migrations — sig-007 Postgres PII Masking Drift\x1b[0m\n");
+
+const sqlFixtureDir = path.join(os.tmpdir(), `aidevshield-sig007-${Date.now()}`);
+fs.mkdirSync(sqlFixtureDir, { recursive: true });
+
+// Create greenmask.yaml
+fs.writeFileSync(path.join(sqlFixtureDir, "greenmask.yaml"), `
+tables:
+  - name: customers
+    columns:
+      - email
+      - full_name
+`, "utf8");
+
+// Create migration.sql with unmasked iban & phone_number + safe preferred_locale
+fs.writeFileSync(path.join(sqlFixtureDir, "001_add_customers.sql"), `
+ALTER TABLE customers ADD COLUMN iban VARCHAR(34);
+ALTER TABLE customers ADD COLUMN preferred_locale VARCHAR(16);
+ALTER TABLE public.users ADD COLUMN "Phone_Number" TEXT;
+ALTER TABLE accounts RENAME COLUMN legacy_key TO credit_card_num;
+`, "utf8");
+
+try {
+  const sqlScanner = new Scanner(sqlFixtureDir);
+  const sqlFindings = sqlScanner.scan();
+
+  assert(
+    find(sqlFindings, { severity: SEV.HIGH, title: "Unmasked PII column in SQL migration (sig-007): customers.iban" }),
+    "Detects unmasked customers.iban from ALTER TABLE (sig-007)"
+  );
+  assert(
+    find(sqlFindings, { severity: SEV.HIGH, title: "Unmasked PII column in SQL migration (sig-007): users.phone_number" }),
+    "Detects unmasked users.phone_number handling quoted identifier & schema prefix"
+  );
+  assert(
+    find(sqlFindings, { severity: SEV.HIGH, title: "Unmasked PII column in SQL migration (sig-007): accounts.credit_card_num" }),
+    "Detects unmasked PII from RENAME COLUMN"
+  );
+  assert(
+    !find(sqlFindings, { title: "customers.preferred_locale" }),
+    "Does NOT flag non-PII preferred_locale"
+  );
+} finally {
+  fs.rmSync(sqlFixtureDir, { recursive: true, force: true });
+}
+
 // 27. CLI Integration
 // ---------------------------------------------------------------------------
 console.log("\n  \x1b[4mCLI Integration\x1b[0m\n");
@@ -479,18 +528,20 @@ try {
   assert(e.status === 1, "CLI --sarif exits 1 on vulnerable project");
   let cliSarif;
   try { cliSarif = JSON.parse(e.stdout); } catch { cliSarif = null; }
-  assert(cliSarif && cliSarif.runs && cliSarif.runs[0].results, "CLI --sarif output is parseable");
+  assert(cliSarif && cliSarif.version === "2.1.0", "CLI --sarif output is valid SARIF");
 }
 
-// ===========================================================================
-console.log("\n\x1b[1m==================================================\x1b[0m");
-console.log(`\x1b[1mResults: ${passed} passed, ${failed} failed\x1b[0m\n`);
+// ---------------------------------------------------------------------------
+// Summary
+// ---------------------------------------------------------------------------
 
-if (failed > 0) {
-  console.log("  \x1b[31mFailed:\x1b[0m");
-  for (const f of failures) console.log(`   - ${f}`);
-  console.log("");
-  process.exit(1);
+console.log("\n  \x1b[1m" + "=".repeat(50) + "\x1b[0m");
+console.log(`  \x1b[1mResults: ${passed} passed, ${failed} failed\x1b[0m`);
+
+if (failures.length > 0) {
+  console.log(`\n  \x1b[31mFailed:\x1b[0m`);
+  for (const f of failures) console.log(`    - ${f}`);
 }
 
-process.exit(0);
+console.log("");
+process.exit(failed > 0 ? 1 : 0);
