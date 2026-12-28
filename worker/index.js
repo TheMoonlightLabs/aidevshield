@@ -538,7 +538,8 @@ export default {
           "wildcard_users", "untrusted_interpolation", "pwn_request",
           "unpinned_actions", "cacheract", "lifecycle_rce", "hidden_unicode_prompt_injection",
           "mcp_command_risks", "env_exposure", "sig003_ungated_matrix_prs",
-          "sig005_transformed_secret_leaks", "sig007_postgres_pii_masking_drift"
+          "sig005_transformed_secret_leaks", "sig007_postgres_pii_masking_drift",
+          "sig008_mcp_tool_collision_idempotency"
         ],
         timestamp: new Date().toISOString()
       }), {
@@ -641,7 +642,17 @@ export default {
 
       let files = body.files;
       if (!files && typeof body.code === "string") {
-        const defaultPath = body.path || ".github/workflows/ci.yml";
+        let defaultPath = body.path;
+        if (!defaultPath) {
+          const trimmedCode = body.code.trim();
+          if (trimmedCode.startsWith("{") && (trimmedCode.includes('"tools"') || trimmedCode.includes('"mcpServers"'))) {
+            defaultPath = "mcp.json";
+          } else if (trimmedCode.toUpperCase().includes("ALTER TABLE") || trimmedCode.toUpperCase().includes("CREATE TABLE")) {
+            defaultPath = "migrations/001_schema.sql";
+          } else {
+            defaultPath = ".github/workflows/ci.yml";
+          }
+        }
         files = { [defaultPath]: body.code };
       }
 
