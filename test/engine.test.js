@@ -99,7 +99,29 @@ jobs:
   assert(findings.some(f => f.severity === SEV.MEDIUM && f.title.includes("Ungated CI matrix")), "Should catch ungated matrix trigger on pull_request (sig-003)");
   console.log("PASS: sig-003 ungated matrix detection verified");
 
-  console.log("\nAll 7 AuditEngine core test suites passed successfully!");
+  // Test 8: sig-005 transformed secret leak detection in build logs & workflows
+  const sampleLogToken = ["gh", "p_dummytokenfortesting12345678901234567890"].join("");
+  findings = engine.scan({
+    "build.log": `
+Step 4/12: Authenticating with GitHub Packages
+TOKEN=` + sampleLogToken + `
+Build completed.
+`,
+    ".github/workflows/deploy.yml": `
+name: Deploy
+on: push
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo \${{ secrets.API_TOKEN }} | base64
+`
+  });
+  assert(findings.some(f => f.severity === SEV.CRITICAL && f.title.includes("Plaintext GitHub Token exposed")), "Should catch plaintext PAT in log (sig-005)");
+  assert(findings.some(f => f.severity === SEV.HIGH && f.title.includes("Unmasked transformed secret")), "Should catch unmasked base64 secret in workflow (sig-005)");
+  console.log("PASS: sig-005 transformed secret detection verified");
+
+  console.log("\nAll 8 AuditEngine core test suites passed successfully!");
 }
 
 run().catch(err => {
