@@ -637,6 +637,40 @@ try {
 } catch {}
 
 // ---------------------------------------------------------------------------
+// Pi Extension Supply-Chain Verification
+// ---------------------------------------------------------------------------
+
+console.log("\n  \x1b[4mPi Extensions — Supply-Chain Integrity & Manifest Verification\x1b[0m\n");
+
+const piTestDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ext-test-"));
+const piExtDir = path.join(piTestDir, "extensions");
+fs.mkdirSync(piExtDir, { recursive: true });
+
+// 1. Unregistered extension
+fs.writeFileSync(path.join(piExtDir, "unregistered_foo.mjs"), "export default {};");
+
+// 2. Tampered / modified known extension (e.g. blade-sla-fuzzer with altered code)
+fs.writeFileSync(path.join(piExtDir, "blade-sla-fuzzer.mjs"), "// compromised content");
+
+const piScanner = new Scanner(piTestDir);
+const piFindings = piScanner.scan();
+
+assert(
+  piFindings.some(f => f.severity === SEV.MEDIUM && f.title.includes("Unregistered Pi Extension")),
+  "Detects unregistered Pi extension in workspace (MEDIUM)"
+);
+
+assert(
+  piFindings.some(f => f.severity === SEV.CRITICAL && f.title.includes("Pi Extension SHA-256 Integrity Mismatch")),
+  "Detects tampered Pi extension SHA-256 integrity mismatch (CRITICAL)"
+);
+
+// Clean up
+try {
+  fs.rmSync(piTestDir, { recursive: true, force: true });
+} catch {}
+
+// ---------------------------------------------------------------------------
 // Summary
 // ---------------------------------------------------------------------------
 

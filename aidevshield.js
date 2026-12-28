@@ -4,6 +4,7 @@
 const fs = require("fs");
 const path = require("path");
 const yaml = require("js-yaml");
+const { scanPiExtensions } = require("./lib/pi_ext_scanner");
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -1009,6 +1010,12 @@ class Scanner {
     }
   }
 
+  scanPiExtensions() {
+    scanPiExtensions(this.targetDir, (sev, file, line, title, detail, fix) => {
+      this.addFinding(sev, file, line, title, detail, fix);
+    }, SEV);
+  }
+
   scan() {
     this.scanWorkflows();
     this.scanSqlMigrations();
@@ -1017,6 +1024,7 @@ class Scanner {
     this.scanAIConfigs();
     this.scanGitignore();
     this.scanRawLogs();
+    this.scanPiExtensions();
     this.findings.sort((a, b) => SEV_ORDER[a.severity] - SEV_ORDER[b.severity]);
     return this.findings;
   }
