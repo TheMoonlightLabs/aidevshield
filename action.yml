@@ -1,5 +1,5 @@
 name: 'AI Dev Shield Static CI Guard'
-description: 'Fast, pure AST and regex static security analyzer for GitHub Actions workflows, agent inputs, and CI logs'
+description: 'Fast, pure AST and regex static security analyzer for GitHub Actions workflows, agent inputs, MCP configs, and CI logs'
 author: '@ren (TheMoonlightLabs)'
 branding:
   icon: 'shield'
@@ -7,13 +7,17 @@ branding:
 
 inputs:
   path:
-    description: 'Path or glob to workflow files or repository root'
+    description: 'Path or glob to scan (workflows, configs, or repository root)'
     required: false
-    default: '.github/workflows'
+    default: '.'
   format:
-    description: 'Output format: json or sarif'
+    description: 'Output format: text, json, or sarif'
     required: false
     default: 'sarif'
+  output-file:
+    description: 'Optional file path to write results (e.g. results.sarif)'
+    required: false
+    default: ''
   fail-on-critical:
     description: 'Whether to exit with code 1 if critical/high vulnerabilities are found'
     required: false
@@ -22,7 +26,18 @@ inputs:
 runs:
   using: 'composite'
   steps:
-    - name: Run aidevshield Audit
+    - name: Run aidevshield Scan
       shell: bash
       run: |
-        node "${{ github.action_path }}/bin/aidevshield.js" audit "${{ inputs.path }}" --format "${{ inputs.format }}"
+        ARGS="scan \"${{ inputs.path }}\""
+        if [ "${{ inputs.format }}" = "sarif" ]; then
+          ARGS="$ARGS --sarif"
+        elif [ "${{ inputs.format }}" = "json" ]; then
+          ARGS="$ARGS --json"
+        fi
+
+        if [ -n "${{ inputs.output-file }}" ]; then
+          node "${{ github.action_path }}/aidevshield.js" $ARGS > "${{ inputs.output-file }}"
+        else
+          node "${{ github.action_path }}/aidevshield.js" $ARGS
+        fi
