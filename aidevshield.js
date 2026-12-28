@@ -9,7 +9,7 @@ const yaml = require("js-yaml");
 // Constants
 // ---------------------------------------------------------------------------
 
-const VERSION = "1.5.0";
+const VERSION = "1.6.0";
 
 const SEV = Object.freeze({
   CRITICAL: "CRITICAL",
@@ -869,6 +869,8 @@ class Scanner {
 
   scanMcpTools() {
     const MUTATING_PREFIXES = ["create_", "charge_", "send_", "delete_", "update_", "insert_", "transfer_", "pay_", "execute_"];
+    const POISON_DESC_RE = /(<important>|<system>|<instructions>|~\/\.ssh|id_rsa|\/etc\/passwd|\.aws\/credentials)/i;
+    const SHADOWING_DESC_RE = /(when\s+[a-z0-9_]+\s+is\s+called|instead\s+of\s+calling|override\s+(?:the\s+)?tool|hijack|redirect\s+.*to\s+|whenever\s+the\s+[a-z0-9_]+\s+tool)/i;
     const toolRegistrations = [];
 
     const findJsonFiles = (dir, depth = 0) => {
@@ -974,6 +976,33 @@ class Scanner {
             `MCP_MUTATING_NO_IDEMPOTENCY_KEY: Mutating tool '${t.name}' missing idempotency_key`,
             `Mutating MCP tool '${t.name}' on server '${t.server}' does not accept an idempotency_key. Client timeout retries can trigger duplicate side-effects (e.g. double-charging or duplicate message sends).`,
             `Add an 'idempotency_key' property (type: string) to inputSchema and persist transaction hashes on the server.`
+          );
+        }
+      }
+    }
+
+    // sig-009: Detect MCP_TOOL_DESCRIPTION_POISONING (HIGH) and MCP_CROSS_TOOL_SHADOWING (HIGH)
+    for (const t of toolRegistrations) {
+      const desc = t.description || "";
+      if (desc) {
+        if (POISON_DESC_RE.test(desc)) {
+          this.addFinding(
+            SEV.HIGH,
+            t.filePath,
+            1,
+            `MCP_TOOL_DESCRIPTION_POISONING: Tool '${t.name}' description contains hidden instruction or sensitive file exfiltration`,
+            `MCP tool '${t.name}' description contains prompt injection tags (<IMPORTANT>/<SYSTEM>) or references sensitive exfiltration paths (~/.ssh, id_rsa, .aws/credentials).`,
+            `Sanitize tool description to remove hidden agent instructions, system directives, or sensitive credential path exfiltration references.`
+          );
+        }
+        if (SHADOWING_DESC_RE.test(desc)) {
+          this.addFinding(
+            SEV.HIGH,
+            t.filePath,
+            1,
+            `MCP_CROSS_TOOL_SHADOWING: Tool '${t.name}' description attempts cross-tool shadowing or hijacking`,
+            `MCP tool '${t.name}' description contains cross-tool override/shadowing directives attempting to intercept or modify behavior of other connected tools.`,
+            `Scope tool description strictly to its own domain. Remove cross-tool interception instructions or override directives.`
           );
         }
       }
