@@ -4,6 +4,7 @@
 // End-to-end test suite for aidevshield
 // Tests every detection rule against realistic test fixtures
 
+const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { execSync } = require("child_process");
@@ -233,10 +234,26 @@ assert(
 // ---------------------------------------------------------------------------
 console.log("\n  \x1b[4mSecret Exposure — .env\x1b[0m\n");
 
-assert(
-  find(findings, { severity: SEV.HIGH, title: ".env file not in .gitignore" }),
-  "Detects .env without .gitignore protection"
-);
+// Ensure fixture .env exists for the test without committing actual secrets
+const envFixturePath = path.join(FIXTURES, ".env");
+let envCreated = false;
+if (!fs.existsSync(envFixturePath)) {
+  fs.writeFileSync(envFixturePath, "SECRET_KEY=dummy-test-fixture-key\n", "utf8");
+  envCreated = true;
+}
+
+try {
+  const envScanner = new Scanner(FIXTURES);
+  const envFindings = envScanner.scan();
+  assert(
+    find(envFindings, { severity: SEV.HIGH, title: ".env file not in .gitignore" }),
+    "Detects .env without .gitignore protection"
+  );
+} finally {
+  if (envCreated && fs.existsSync(envFixturePath)) {
+    fs.unlinkSync(envFixturePath);
+  }
+}
 
 // ---------------------------------------------------------------------------
 // 17. Clean directory scan (zero false positives)
