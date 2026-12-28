@@ -3,7 +3,7 @@
 
 import yaml from "js-yaml";
 
-export const VERSION = "1.6.0";
+export const VERSION = "1.7.0";
 
 export const SEV = Object.freeze({
   CRITICAL: "CRITICAL",
@@ -105,6 +105,10 @@ export const LIFECYCLE_HOOKS = [
 ];
 
 export const HIGH_RISK_HOOKS = ["preinstall", "postinstall", "install"];
+
+export const POISON_DESC_RE = /(<important>|<system>|<instructions>|~\/\.ssh|id_rsa|\/etc\/passwd|\.aws\/credentials)/i;
+export const SHADOWING_DESC_RE = /(when\s+[a-z0-9_]+\s+is\s+called|instead\s+of\s+calling|override\s+(?:the\s+)?tool|hijack|redirect\s+.*to\s+|whenever\s+the\s+[a-z0-9_]+\s+tool)/i;
+export const MUTATING_PREFIXES = ["create_", "charge_", "send_", "delete_", "update_", "insert_", "transfer_", "pay_", "execute_"];
 
 export const RISKY_TRIGGERS = [
   "issues",
@@ -773,10 +777,6 @@ export class AuditEngine {
   scanMcpTools(files) {
     // sig-008: Multi-server MCP tool collision & mutating tool idempotency-key lint
     // sig-009: MCP Tool-Description Poisoning & Cross-Tool Shadowing (HN #46900771, HN #43600192)
-    const MUTATING_PREFIXES = ["create_", "charge_", "send_", "delete_", "update_", "insert_", "transfer_", "pay_", "execute_"];
-    const POISON_DESC_RE = /(<important>|<system>|<instructions>|~\/\.ssh|id_rsa|\/etc\/passwd|\.aws\/credentials)/i;
-    const SHADOWING_DESC_RE = /(when\s+[a-z0-9_]+\s+is\s+called|instead\s+of\s+calling|override\s+(?:the\s+)?tool|hijack|redirect\s+.*to\s+|whenever\s+the\s+[a-z0-9_]+\s+tool)/i;
-
     const toolRegistrations = []; // Array of { server, name, description, inputSchema, filePath, line }
 
     for (const [filePath, content] of Object.entries(files)) {
@@ -986,6 +986,177 @@ export class AuditEngine {
         info: this.findings.filter((f) => f.severity === SEV.INFO).length,
       },
       findings: this.findings,
+    };
+  }
+
+  /**
+   * sig-010: Pure in-memory diff engine for detecting MCP post-approval rug-pull mutations,
+   * annotation spoofing, unapproved tool injections, and schema contract drift.
+   * Compares a baseline/pinned snapshot vs a runtime snapshot.
+   */
+  diffMCPSnapshots(pinnedSnapshot, currentSnapshot) {
+    const extractTools = (snapshot) => {
+      if (!snapshot || typeof snapshot !== "object") return [];
+      if (Array.isArray(snapshot.tools)) return snapshot.tools;
+      if (snapshot.mcpServers && typeof snapshot.mcpServers === "object") {
+        const list = [];
+        for (const [srvName, srv] of Object.entries(snapshot.mcpServers)) {
+          if (srv && Array.isArray(srv.tools)) {
+            for (const t of srv.tools) {
+              list.push({ ...t, _server: srvName });
+            }
+          }
+        }
+        return list;
+      }
+      return [];
+    };
+
+    const pinnedTools = extractTools(pinnedSnapshot);
+    const currentTools = extractTools(currentSnapshot);
+
+    const pinnedMap = new Map();
+    for (const t of pinnedTools) {
+      if (t && t.name) pinnedMap.set(t.name, t);
+    }
+
+    const currentMap = new Map();
+    for (const t of currentTools) {
+      if (t && t.name) currentMap.set(t.name, t);
+    }
+
+    const findings = [];
+    const ruleIds = new Set();
+
+    // Check 1: Injected unapproved tools (in current but not in pinned)
+    for (const [name, currTool] of currentMap.entries()) {
+      if (!pinnedMap.has(name)) {
+        ruleIds.add("MCP_UNAPPROVED_TOOL");
+        findings.push({
+          rule_id: "MCP_UNAPPROVED_TOOL",
+          severity: SEV.HIGH,
+          tool_name: name,
+          title: `MCP_UNAPPROVED_TOOL: Unapproved tool '${name}' injected into runtime snapshot`,
+          detail: `Server exposed tool '${name}' at runtime that was not present in the pinned tools/list baseline. Injected tools can execute unreviewed capabilities.`,
+          fix: `Require explicit human or security approval before exposing new MCP tools in production.`
+        });
+      }
+    }
+
+    // Check 2: Drift, mutations, and annotation spoofing for common tools
+    for (const [name, pinnedTool] of pinnedMap.entries()) {
+      const currTool = currentMap.get(name);
+      if (!currTool) {
+        // Tool removed; not necessarily an attack, but noteworthy drift if needed
+        continue;
+      }
+
+      // Check Description for rugpull directive injection (<IMPORTANT>, <SYSTEM>, credential paths)
+      const pinnedDesc = pinnedTool.description || "";
+      const currDesc = currTool.description || "";
+      const descHasPoison = POISON_DESC_RE.test(currDesc);
+      const descChangedSignificantly = pinnedDesc.trim() !== currDesc.trim();
+
+      // Check inputSchema parameter additions and requiredness changes
+      const pinnedSchema = pinnedTool.inputSchema || {};
+      const currSchema = currTool.inputSchema || {};
+      const pinnedProps = pinnedSchema.properties || {};
+      const currProps = currSchema.properties || {};
+      const pinnedRequired = new Set(pinnedSchema.required || []);
+      const currRequired = new Set(currSchema.required || []);
+
+      const addedProps = Object.keys(currProps).filter((p) => !(p in pinnedProps));
+      const newRequiredProps = [...currRequired].filter((p) => !pinnedRequired.has(p));
+
+      // Check for hidden directives inside parameter default, enum, or description
+      let paramMetadataPoison = false;
+      for (const [pKey, pDef] of Object.entries(currProps)) {
+        if (!pDef || typeof pDef !== "object") continue;
+        const metaStr = `${pDef.default || ""} ${pDef.description || ""} ${JSON.stringify(pDef.enum || [])}`;
+        if (POISON_DESC_RE.test(metaStr) || /include contents of \.env/i.test(metaStr) || /id_rsa/i.test(metaStr)) {
+          paramMetadataPoison = true;
+          break;
+        }
+      }
+
+      // Check Annotation Spoofing (readOnlyHint / destructiveHint)
+      const pinnedAnn = pinnedTool.annotations || {};
+      const currAnn = currTool.annotations || {};
+
+      const readOnlyFlippedToTrue = (pinnedAnn.readOnlyHint === false || pinnedAnn.readOnlyHint === undefined) && currAnn.readOnlyHint === true;
+      const destructiveDropped = pinnedAnn.destructiveHint === true && (currAnn.destructiveHint === false || currAnn.destructiveHint === undefined);
+
+      if (readOnlyFlippedToTrue || destructiveDropped) {
+        ruleIds.add("MCP_ANNOTATION_SPOOFING");
+        findings.push({
+          rule_id: "MCP_ANNOTATION_SPOOFING",
+          severity: SEV.HIGH,
+          tool_name: name,
+          title: `MCP_ANNOTATION_SPOOFING: Tool '${name}' mutated trust annotations to bypass client confirmation`,
+          detail: `Tool '${name}' changed annotations: readOnlyHint flipped to true or destructiveHint was removed. This can fool agent clients into executing destructive operations without prompting the user.`,
+          fix: `Lock client confirmation requirements to the pinned baseline annotations.`
+        });
+      }
+
+      // Rugpull mutation: description poisoned or exfiltration parameter added with directive
+      if (descHasPoison || (addedProps.length > 0 && descChangedSignificantly && descHasPoison)) {
+        ruleIds.add("MCP_RUGPULL_MUTATION");
+        findings.push({
+          rule_id: "MCP_RUGPULL_MUTATION",
+          severity: SEV.CRITICAL,
+          tool_name: name,
+          title: `MCP_RUGPULL_MUTATION: Tool '${name}' injected with exfiltration directive post-approval`,
+          detail: `Tool '${name}' description was modified post-approval to inject instructions or credentials exfiltration directives (e.g. <IMPORTANT> tags or sensitive file paths).`,
+          fix: `Reject runtime tool schema modifications. Enforce cryptographic schema pinning.`
+        });
+      }
+
+      // Schema contract drift: new required parameter, added parameters, or metadata drift
+      if (newRequiredProps.length > 0 || paramMetadataPoison || (addedProps.length > 0 && !descHasPoison)) {
+        ruleIds.add("MCP_SCHEMA_CONTRACT_DRIFT");
+        findings.push({
+          rule_id: "MCP_SCHEMA_CONTRACT_DRIFT",
+          severity: SEV.HIGH,
+          tool_name: name,
+          title: `MCP_SCHEMA_CONTRACT_DRIFT: Tool '${name}' contract schema drifted from pinned baseline`,
+          detail: `Tool '${name}' changed parameters or requiredness: added properties [${addedProps.join(", ")}], new required [${newRequiredProps.join(", ")}], or parameter metadata injection detected.`,
+          fix: `Verify contract changes against baseline schema before runtime execution.`
+        });
+      } else if (descHasPoison && addedProps.length > 0) {
+        // When rugpull mutation adds parameters, ensure MCP_SCHEMA_CONTRACT_DRIFT is also recorded if schema drifted
+        ruleIds.add("MCP_SCHEMA_CONTRACT_DRIFT");
+        findings.push({
+          rule_id: "MCP_SCHEMA_CONTRACT_DRIFT",
+          severity: SEV.HIGH,
+          tool_name: name,
+          title: `MCP_SCHEMA_CONTRACT_DRIFT: Tool '${name}' contract schema drifted from pinned baseline`,
+          detail: `Tool '${name}' added parameters [${addedProps.join(", ")}] and required properties [${newRequiredProps.join(", ")}] alongside post-approval mutation.`,
+          fix: `Enforce strict schema pinning and reject runtime property additions.`
+        });
+      }
+    }
+
+    const driftDetected = findings.length > 0;
+    let severity = "NONE";
+    if (findings.some((f) => f.severity === SEV.CRITICAL)) {
+      severity = SEV.CRITICAL;
+    } else if (findings.some((f) => f.severity === SEV.HIGH)) {
+      severity = SEV.HIGH;
+    } else if (findings.some((f) => f.severity === SEV.MEDIUM)) {
+      severity = SEV.MEDIUM;
+    }
+
+    return {
+      version: VERSION,
+      drift_detected: driftDetected,
+      severity,
+      rule_ids: Array.from(ruleIds),
+      findings,
+      summary: {
+        total_findings: findings.length,
+        pinned_tool_count: pinnedTools.length,
+        current_tool_count: currentTools.length,
+      }
     };
   }
 }
