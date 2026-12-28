@@ -539,7 +539,7 @@ export default {
           "unpinned_actions", "cacheract", "lifecycle_rce", "hidden_unicode_prompt_injection",
           "mcp_command_risks", "env_exposure", "sig003_ungated_matrix_prs",
           "sig005_transformed_secret_leaks", "sig007_postgres_pii_masking_drift",
-          "sig008_mcp_tool_collision_idempotency"
+          "sig008_mcp_tool_collision_idempotency", "sig009_mcp_tool_poisoning_shadowing"
         ],
         timestamp: new Date().toISOString()
       }), {
