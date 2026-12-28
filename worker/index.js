@@ -494,6 +494,41 @@ const OPENAPI_SPEC = {
         }
       }
     },
+    "/api/mcp/oauth-audit": {
+      post: {
+        summary: "Deterministic OAuth 2.1 discovery & PKCE downgrade audit (sig-011)",
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                properties: {
+                  mcp_url: { type: "string" },
+                  unauth_status: { type: "integer" },
+                  www_authenticate: { type: "string" },
+                  prm_status: { type: "integer" },
+                  prm: { type: "object" },
+                  as_metadata: { type: "object" }
+                },
+                required: ["unauth_status"]
+              }
+            }
+          }
+        },
+        responses: {
+          "200": {
+            description: "OAuth 2.1 compliance result: compliant, severity, rule_ids, and findings"
+          },
+          "400": {
+            description: "Missing or malformed input object"
+          },
+          "413": {
+            description: "Payload exceeds 500KB cap"
+          }
+        }
+      }
+    },
     "/health": {
       get: {
         summary: "Service liveness, version, and performance telemetry",
@@ -544,6 +579,24 @@ Detects:
 - \`MCP_UNAPPROVED_TOOL\` (HIGH)
 - \`MCP_SCHEMA_CONTRACT_DRIFT\` (HIGH)
 
+### POST /api/mcp/oauth-audit
+Audits MCP servers for OAuth 2.1 discovery compliance & PKCE downgrade resilience (sig-011):
+\`\`\`json
+{
+  "mcp_url": "https://mcp.example.com/mcp",
+  "unauth_status": 401,
+  "www_authenticate": "Bearer resource_metadata=\\"https://mcp.example.com/.well-known/oauth-protected-resource\\"",
+  "prm_status": 200,
+  "prm": { ... },
+  "as_metadata": { ... }
+}
+\`\`\`
+Detects:
+- \`MCP_OAUTH_MISSING_PRM\` (CRITICAL): Missing RFC 9728 Protected Resource Metadata
+- \`MCP_OAUTH_PKCE_PLAIN\` (HIGH): Authorization server advertises forbidden 'plain' PKCE
+- \`MCP_OAUTH_NO_RESOURCE_INDICATOR\` (HIGH): Missing RFC 8707 Resource Indicators
+- \`MCP_OAUTH_INSECURE_ISSUER\` (CRITICAL): Non-TLS cleartext HTTP authorization server/issuer
+
 ### GET /api/openapi.json
 Returns OpenAPI 3.1.0 specification.
 `;
@@ -585,7 +638,7 @@ export default {
           "mcp_command_risks", "env_exposure", "sig003_ungated_matrix_prs",
           "sig005_transformed_secret_leaks", "sig007_postgres_pii_masking_drift",
           "sig008_mcp_tool_collision_idempotency", "sig009_mcp_tool_poisoning_shadowing",
-          "sig010_mcp_rugpull_mutation_diff"
+          "sig010_mcp_rugpull_mutation_diff", "sig011_mcp_oauth21_discovery_pkce_audit"
         ],
         timestamp: new Date().toISOString()
       }), {
@@ -839,6 +892,71 @@ export default {
         return new Response(JSON.stringify({
           error: "Internal Server Error",
           detail: `Diff engine error: ${err.message}`
+        }), {
+          status: 500,
+          headers: { ...corsHeaders, "Content-Type": "application/json" }
+        });
+      }
+    }
+
+    // POST /api/mcp/oauth-audit endpoint (sig-011 OAuth 2.1 discovery & PKCE downgrade audit)
+    if (url.pathname === "/api/mcp/oauth-audit") {
+      if (request.method !== "POST") {
+        return new Response(JSON.stringify({
+          error: "Method Not Allowed",
+          detail: "POST /api/mcp/oauth-audit requires a JSON request body with discovery metadata"
+        }), {
+          status: 405,
+          headers: { ...corsHeaders, "Content-Type": "application/json" }
+        });
+      }
+
+      const contentLength = parseInt(request.headers.get("content-length") || "0", 10);
+      if (contentLength > 512 * 1024) {
+        return new Response(JSON.stringify({
+          error: "Payload Too Large",
+          detail: "Payload exceeds 512KB limit"
+        }), {
+          status: 413,
+          headers: { ...corsHeaders, "Content-Type": "application/json" }
+        });
+      }
+
+      let body;
+      try {
+        body = await request.json();
+      } catch (err) {
+        return new Response(JSON.stringify({
+          error: "Bad Request",
+          detail: "Invalid JSON in request body"
+        }), {
+          status: 400,
+          headers: { ...corsHeaders, "Content-Type": "application/json" }
+        });
+      }
+
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return new Response(JSON.stringify({
+          error: "Bad Request",
+          detail: "Request body must be a JSON object"
+        }), {
+          status: 400,
+          headers: { ...corsHeaders, "Content-Type": "application/json" }
+        });
+      }
+
+      try {
+        const engine = new AuditEngine();
+        const auditResult = engine.auditMCPOAuth(body);
+
+        return new Response(JSON.stringify(auditResult, null, 2), {
+          status: 200,
+          headers: { ...corsHeaders, "Content-Type": "application/json" }
+        });
+      } catch (err) {
+        return new Response(JSON.stringify({
+          error: "Internal Server Error",
+          detail: `OAuth audit error: ${err.message}`
         }), {
           status: 500,
           headers: { ...corsHeaders, "Content-Type": "application/json" }
