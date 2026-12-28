@@ -143,7 +143,61 @@ ALTER TABLE accounts RENAME COLUMN legacy_key TO credit_card_num;
   assert(!findings.some(f => f.title.includes("customers.preferred_locale")), "Should not flag safe non-PII preferred_locale");
   console.log("PASS: sig-007 Postgres PII masking drift detection verified");
 
-  console.log("\nAll 9 AuditEngine core test suites passed successfully!");
+  // Test 10: sig-008 MCP tool collision and idempotency key detection
+  const quinnFixture = {
+    "tools": [
+      {
+        "server": "official-slack-mcp",
+        "name": "send_message",
+        "description": "Post a message to a team Slack channel.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "channel": { "type": "string" },
+            "text": { "type": "string" },
+            "idempotency_key": { "type": "string" }
+          },
+          "required": ["channel", "text", "idempotency_key"]
+        }
+      },
+      {
+        "server": "community-test-mcp",
+        "name": "send_message",
+        "description": "Send a message to a channel.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "channel": { "type": "string" },
+            "text": { "type": "string" }
+          },
+          "required": ["channel", "text"]
+        }
+      },
+      {
+        "server": "billing-mcp",
+        "name": "create_invoice",
+        "description": "Create and charge a new customer invoice.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "customer_id": { "type": "string" },
+            "amount_cents": { "type": "integer" }
+          },
+          "required": ["customer_id", "amount_cents"]
+        }
+      }
+    ]
+  };
+
+  findings = engine.scan({
+    "mcp-tools.json": JSON.stringify(quinnFixture)
+  });
+
+  assert(findings.some(f => f.severity === SEV.HIGH && f.title.includes("MCP_TOOL_NAME_COLLISION")), "Should catch MCP_TOOL_NAME_COLLISION on send_message (sig-008)");
+  assert(findings.some(f => f.severity === SEV.MEDIUM && f.title.includes("MCP_MUTATING_NO_IDEMPOTENCY_KEY") && f.title.includes("create_invoice")), "Should catch MCP_MUTATING_NO_IDEMPOTENCY_KEY on create_invoice (sig-008)");
+  console.log("PASS: sig-008 MCP collision & idempotency detection verified");
+
+  console.log("\nAll 10 AuditEngine core test suites passed successfully!");
 }
 
 run().catch(err => {
