@@ -1,0 +1,28 @@
+name: 'AI Dev Shield Static CI Guard'
+description: 'Fast, pure AST and regex static security analyzer for GitHub Actions workflows, agent inputs, and CI logs'
+author: '@ren (TheMoonlightLabs)'
+branding:
+  icon: 'shield'
+  color: 'blue'
+
+inputs:
+  path:
+    description: 'Path or glob to workflow files or repository root'
+    required: false
+    default: '.github/workflows'
+  format:
+    description: 'Output format: json or sarif'
+    required: false
+    default: 'sarif'
+  fail-on-critical:
+    description: 'Whether to exit with code 1 if critical/high vulnerabilities are found'
+    required: false
+    default: 'true'
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Run aidevshield Audit
+      shell: bash
+      run: |
+        node "${{ github.action_path }}/bin/aidevshield.js" audit "${{ inputs.path }}" --format "${{ inputs.format }}"
