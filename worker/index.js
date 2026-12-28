@@ -236,7 +236,7 @@ const LANDING_PAGE_HTML = `<!DOCTYPE html>
   <div class="container">
     <header>
       <span class="badge">Open Source Security</span>
-      <h1>aidevshield v1.3.0</h1>
+      <h1>aidevshield v1.4.0</h1>
       <p class="lead">Static security analyzer for AI coding configurations, GitHub Actions workflows, and npm lifecycle scripts.</p>
       <div class="nav-links">
         <a href="/api/openapi.json">OpenAPI Spec (/api/openapi.json)</a>
@@ -256,6 +256,7 @@ const LANDING_PAGE_HTML = `<!DOCTYPE html>
             <option value="pwnrequest">Pwn Request: pull_request_target with Untrusted Checkout</option>
             <option value="matrix-explosion">sig-003: Ungated CI Matrix Trigger on Agent PRs</option>
             <option value="transformed-secret">sig-005: Transformed Secret Leaking into CI Log</option>
+            <option value="postgres-pii-drift">sig-007: Postgres PII Masking Drift in SQL Migration</option>
             <option value="ai-shell">AI Action with Arbitrary Shell Execution</option>
             <option value="lifecycle">npm package.json: Remote Code Execution via curl | sh</option>
             <option value="unicode">Invisible Prompt Injection (.cursorrules Hidden Unicode)</option>
@@ -317,6 +318,10 @@ const LANDING_PAGE_HTML = `<!DOCTYPE html>
       "transformed-secret": {
         path: "ci-job.log",
         content: "Step 3/8: Setting up credentials\\nAUTH_TOKEN=TEST_TOKEN_EXAMPLE_123456789\\ncurl -H \\\"Authorization: Bearer \$AUTH_TOKEN\\\" https://api.internal/deploy"
+      },
+      "postgres-pii-drift": {
+        path: "migrations/002_add_customer_iban.sql",
+        content: "ALTER TABLE customers ADD COLUMN iban VARCHAR(34);\\nALTER TABLE customers ADD COLUMN preferred_locale VARCHAR(16);\\nALTER TABLE public.users ADD COLUMN \\\"Phone_Number\\\" TEXT;"
       },
       "ai-shell": {
         path: ".github/workflows/ai-assistant.yml",
@@ -533,7 +538,7 @@ export default {
           "wildcard_users", "untrusted_interpolation", "pwn_request",
           "unpinned_actions", "cacheract", "lifecycle_rce", "hidden_unicode_prompt_injection",
           "mcp_command_risks", "env_exposure", "sig003_ungated_matrix_prs",
-          "sig005_transformed_secret_leaks"
+          "sig005_transformed_secret_leaks", "sig007_postgres_pii_masking_drift"
         ],
         timestamp: new Date().toISOString()
       }), {
@@ -634,11 +639,16 @@ export default {
         });
       }
 
-      const files = body.files;
+      let files = body.files;
+      if (!files && typeof body.code === "string") {
+        const defaultPath = body.path || ".github/workflows/ci.yml";
+        files = { [defaultPath]: body.code };
+      }
+
       if (!files || typeof files !== "object" || Array.isArray(files)) {
         return new Response(JSON.stringify({
           error: "Bad Request",
-          detail: "Field 'files' is required and must be an object of { [path: string]: string }"
+          detail: "Field 'files' (or 'code') is required and must be an object of { [path: string]: string }"
         }), {
           status: 400,
           headers: { ...corsHeaders, "Content-Type": "application/json" }
