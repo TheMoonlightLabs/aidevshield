@@ -1,0 +1,641 @@
+// src/engine.js — Pure in-memory security scanner engine for GitHub Workflows, package.json, and AI Agent configs.
+// Zero node fs/child_process dependencies; works natively in Node.js, Cloudflare Workers, and browser runtimes.
+
+import yaml from "js-yaml";
+
+export const VERSION = "1.1.0";
+
+export const SEV = Object.freeze({
+  CRITICAL: "CRITICAL",
+  HIGH: "HIGH",
+  MEDIUM: "MEDIUM",
+  LOW: "LOW",
+  INFO: "INFO",
+});
+
+export const SEV_ORDER = Object.freeze({ CRITICAL: 0, HIGH: 1, MEDIUM: 2, LOW: 3, INFO: 4 });
+
+export const UNTRUSTED_FIELDS = [
+  "github.event.issue.title",
+  "github.event.issue.body",
+  "github.event.comment.body",
+  "github.event.pull_request.title",
+  "github.event.pull_request.body",
+  "github.event.pull_request.head.ref",
+  "github.event.pull_request.head.label",
+  "github.event.pull_request.head.repo.default_branch",
+  "github.event.review.body",
+  "github.event.review_comment.body",
+  "github.event.discussion.title",
+  "github.event.discussion.body",
+  "github.event.pages.*.page_name",
+  "github.event.commits.*.message",
+  "github.event.commits.*.author.email",
+  "github.event.commits.*.author.name",
+  "github.event.head_commit.message",
+  "github.event.head_commit.author.email",
+  "github.event.head_commit.author.name",
+  "github.event.workflow_run.head_branch",
+  "github.event.workflow_run.head_commit.message",
+  "github.head_ref",
+];
+
+export const AI_KEYWORDS = [
+  "anthropic", "openai", "cline", "copilot", "cursor",
+  "aider", "gpt", "llm", "ai-triage", "ai-review", "ai-pr",
+  "chatgpt", "gemini", "codex", "claude-code-action",
+  "sweep", "devin", "tabnine", "sourcegraph",
+];
+
+export const DANGEROUS_SCRIPT_PATTERNS = [
+  { pattern: /curl\s+.*\|\s*(?:ba)?sh/i, label: "curl piped to shell" },
+  { pattern: /wget\s+.*\|\s*(?:ba)?sh/i, label: "wget piped to shell" },
+  { pattern: /npm\s+i(?:nstall)?\s+-g\s/i, label: "global npm install" },
+  { pattern: /npx\s+[^@\s]/i, label: "npx without version pinning" },
+  { pattern: /eval\s*\(/i, label: "eval() call" },
+  { pattern: /child_process/i, label: "child_process usage" },
+  { pattern: /exec\s*\(/i, label: "exec() call" },
+  { pattern: /powershell\s/i, label: "PowerShell execution" },
+  { pattern: /cmd\s+\/c/i, label: "cmd.exe execution" },
+  { pattern: /Invoke-WebRequest/i, label: "PowerShell web request" },
+  { pattern: /\bnode\s+-e\s/i, label: "inline Node.js execution" },
+  { pattern: /\bnc\s+-/i, label: "netcat usage" },
+  { pattern: /Buffer\.from\(.*,\s*['"]base64['"]\)/i, label: "base64 decode" },
+  { pattern: /\bnew\s+Function\s*\(/i, label: "dynamic Function constructor" },
+];
+
+export const RISKY_TOKEN_NAMES = [
+  "NPM_TOKEN", "NPM_RELEASE_TOKEN", "NPM_AUTH_TOKEN",
+  "VSCE_PAT", "OVSX_PAT",
+  "PYPI_TOKEN", "PYPI_API_TOKEN",
+  "GH_TOKEN", "GITHUB_TOKEN",
+  "DOCKER_PASSWORD", "DOCKER_TOKEN",
+  "AWS_SECRET_ACCESS_KEY",
+  "NUGET_API_KEY",
+  "RUBYGEMS_AUTH_TOKEN",
+  "CARGO_REGISTRY_TOKEN",
+];
+
+export const OVERLY_PERMISSIVE_PATTERNS = [
+  { pattern: /Bash\(\*\)/, label: "Bash(*) wildcard" },
+  { pattern: /allowed_tools\s*:\s*\[?\s*["']\*["']/, label: "wildcard tool access" },
+  { pattern: /dangerouslyDisableSandbox.*true/i, label: "sandbox disabled" },
+  { pattern: /dangerously-skip-permissions/i, label: "permissions skipped" },
+];
+
+export const AI_CONFIG_FILES = [
+  ".cursorrules",
+  ".cursor/rules",
+  ".clinerules",
+  ".cline/config.json",
+  ".github/copilot-instructions.md",
+  ".aider.conf.yml",
+  ".continue/config.json",
+  ".windsurfrules",
+  "AGENTS.md",
+  "CLAUDE.md",
+  "mcp.json",
+  ".mcp.json",
+];
+
+export const LIFECYCLE_HOOKS = [
+  "preinstall", "install", "postinstall",
+  "preuninstall", "postuninstall",
+  "prepare", "prepack", "postpack", "prepublishOnly",
+];
+
+export const HIGH_RISK_HOOKS = ["preinstall", "postinstall", "install"];
+
+export const RISKY_TRIGGERS = [
+  "issues",
+  "issue_comment",
+  "pull_request_review_comment",
+  "discussion_comment",
+];
+
+export const GITHUB_OWNED_ACTIONS = [
+  "actions/checkout",
+  "actions/setup-node",
+  "actions/setup-python",
+  "actions/setup-java",
+  "actions/setup-go",
+  "actions/setup-dotnet",
+  "actions/cache",
+  "actions/upload-artifact",
+  "actions/download-artifact",
+  "actions/github-script",
+  "actions/labeler",
+  "actions/stale",
+  "github/codeql-action",
+];
+
+export const SUSPICIOUS_UNICODE_RANGES = [
+  [0x200B, 0x200F], // zero-width chars, LTR/RTL marks
+  [0x2028, 0x202F], // line/paragraph separators, embedding controls
+  [0x2060, 0x2064], // word joiner, invisible operators
+  [0x2066, 0x2069], // isolate controls
+  [0xFEFF, 0xFEFF], // zero-width no-break space
+  [0xE0000, 0xE007F], // tag characters
+];
+
+export class AuditEngine {
+  constructor() {
+    this.findings = [];
+  }
+
+  addFinding(severity, file, line, title, detail, fix) {
+    this.findings.push({ severity, file, line, title, detail, fix });
+  }
+
+  /**
+   * Scan an in-memory dictionary of files: { [relativePath: string]: string }
+   */
+  scan(files) {
+    this.findings = [];
+    const normalizedFiles = {};
+    for (const [k, v] of Object.entries(files)) {
+      if (typeof v === "string") {
+        const normKey = k.replace(/\\/g, "/").replace(/^\.\//, "");
+        normalizedFiles[normKey] = v;
+      }
+    }
+
+    this.scanWorkflows(normalizedFiles);
+    this.scanPackageJson(normalizedFiles);
+    this.scanAIConfigs(normalizedFiles);
+    this.scanGitignore(normalizedFiles);
+
+    this.findings.sort((a, b) => SEV_ORDER[a.severity] - SEV_ORDER[b.severity]);
+    return this.findings;
+  }
+
+  scanWorkflows(files) {
+    for (const [filePath, content] of Object.entries(files)) {
+      if (!filePath.startsWith(".github/workflows/") || (!filePath.endsWith(".yml") && !filePath.endsWith(".yaml"))) {
+        continue;
+      }
+
+      let workflow;
+      try {
+        workflow = yaml.load(content);
+      } catch (err) {
+        this.addFinding(SEV.HIGH, filePath, 1,
+          "Malformed GitHub Actions workflow YAML",
+          `YAML parse error: ${err.message}`,
+          "Fix YAML syntax errors so workflow can be validated safely");
+        continue;
+      }
+
+      if (!workflow || typeof workflow !== "object") continue;
+
+      const lines = content.split("\n");
+      this._checkWildcardUsers(workflow, content, filePath, lines);
+      this._checkRiskyTriggers(workflow, content, filePath, lines);
+      this._checkPRTargetCheckout(workflow, content, filePath, lines);
+      this._checkMissingPermissions(workflow, filePath);
+      this._checkUntrustedInterpolation(filePath, lines);
+      this._checkAIWithShell(workflow, filePath, lines);
+      this._checkTokenUsage(filePath, lines);
+      this._checkCacheCredentialMix(content, filePath, lines);
+      this._checkUnpinnedActions(workflow, filePath, lines);
+    }
+  }
+
+  _checkWildcardUsers(workflow, content, filePath, lines) {
+    // Check if allowed_non_write_users is present in workflow structure or text
+    if (!content.includes("allowed_non_write_users")) return;
+    
+    // Look specifically at line context or AST to prevent false positive matching of '*' in cron or branches
+    let matchedLine = -1;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (line.includes("allowed_non_write_users") && (line.includes('"*"') || line.includes("'*'") || line.includes("*"))) {
+        matchedLine = i + 1;
+        break;
+      }
+      // Also check if allowed_non_write_users is followed on next indented line by - "*" or - '*'
+      if (line.includes("allowed_non_write_users") && i + 1 < lines.length) {
+        const next = lines[i + 1].trim();
+        if (next === '- "*"' || next === "- '*'" || next === "- *") {
+          matchedLine = i + 1;
+          break;
+        }
+      }
+    }
+
+    if (matchedLine > 0 || (content.includes("allowed_non_write_users") && (content.includes('"*"') || content.includes("'*'")))) {
+      const lineNum = matchedLine > 0 ? matchedLine : lines.findIndex((l) => l.includes("allowed_non_write_users")) + 1;
+      this.addFinding(SEV.CRITICAL, filePath, lineNum || 1,
+        "Wildcard user permissions on AI workflow",
+        'allowed_non_write_users: "*" lets any GitHub user trigger this workflow, including attackers',
+        "Restrict to specific trusted usernames or remove the wildcard");
+    }
+  }
+
+  _checkRiskyTriggers(workflow, content, filePath, lines) {
+    const triggers = workflow.on || workflow.true;
+    if (!triggers) return;
+
+    const contentLower = content.toLowerCase();
+    const hasAI = AI_KEYWORDS.some((kw) => contentLower.includes(kw));
+    if (!hasAI) return;
+
+    for (const trigger of RISKY_TRIGGERS) {
+      const isTriggered = typeof triggers === "object"
+        ? trigger in triggers
+        : Array.isArray(triggers) && triggers.includes(trigger);
+
+      if (isTriggered) {
+        const lineNum = lines.findIndex((l) => l.includes(trigger)) + 1;
+        this.addFinding(SEV.HIGH, filePath, lineNum || 1,
+          `AI workflow triggered by ${trigger}`,
+          `User-submitted ${trigger} content can be used for prompt injection attacks`,
+          "Sanitize all user input before passing to AI, or restrict trigger to trusted users");
+      }
+    }
+  }
+
+  _checkPRTargetCheckout(workflow, content, filePath, lines) {
+    const triggers = workflow.on || workflow.true;
+    if (!triggers) return;
+
+    const hasPRTarget = typeof triggers === "string"
+      ? triggers === "pull_request_target"
+      : Array.isArray(triggers)
+        ? triggers.includes("pull_request_target")
+        : typeof triggers === "object" && triggers !== null
+          ? "pull_request_target" in triggers
+          : false;
+    if (!hasPRTarget) return;
+
+    const jobs = workflow.jobs;
+    if (!jobs || typeof jobs !== "object") return;
+
+    for (const job of Object.values(jobs)) {
+      if (!job || !Array.isArray(job.steps)) continue;
+
+      for (const step of job.steps) {
+        if (!step || typeof step !== "object") continue;
+        const uses = step.uses || "";
+        if (!uses.includes("actions/checkout")) continue;
+
+        const ref = step.with?.ref || "";
+        const isUntrustedRef =
+          ref.includes("github.event.pull_request.head.sha") ||
+          ref.includes("github.event.pull_request.head.ref") ||
+          ref.includes("github.head_ref");
+
+        if (isUntrustedRef) {
+          const lineNum = lines.findIndex((l) => l.includes("pull_request_target")) + 1;
+          this.addFinding(SEV.CRITICAL, filePath, lineNum || 1,
+            "pull_request_target with untrusted checkout (Pwn Request)",
+            "Checking out PR head in pull_request_target gives untrusted code access to repository secrets",
+            "Use pull_request instead of pull_request_target, or check out the base branch without untrusted code");
+          return;
+        }
+      }
+    }
+
+    const lineNum = lines.findIndex((l) => l.includes("pull_request_target")) + 1;
+    this.addFinding(SEV.HIGH, filePath, lineNum || 1,
+      "pull_request_target trigger used",
+      "pull_request_target runs in the context of the base repo with access to secrets; dangerous if any untrusted code is executed",
+      "Verify that no untrusted code from the PR is checked out or executed");
+  }
+
+  _checkMissingPermissions(workflow, filePath) {
+    const hasTopLevel = "permissions" in workflow;
+    const jobs = workflow.jobs;
+    if (!jobs || typeof jobs !== "object") return;
+
+    const jobsMissingPerms = Object.entries(jobs).filter(
+      ([, job]) => job && typeof job === "object" && !("permissions" in job)
+    );
+
+    if (!hasTopLevel && jobsMissingPerms.length > 0) {
+      const isPublishing = Object.values(jobs).some((job) => {
+        if (!job || !Array.isArray(job.steps)) return false;
+        return job.steps.some((step) => {
+          if (!step) return false;
+          const s = JSON.stringify(step).toLowerCase();
+          return s.includes("publish") || s.includes("deploy") || s.includes("release");
+        });
+      });
+
+      const sev = isPublishing ? SEV.MEDIUM : SEV.LOW;
+      this.addFinding(sev, filePath, 1,
+        "Missing permissions: block in workflow",
+        "Without an explicit permissions block, the workflow inherits default permissions which may grant write access to repository contents, packages, or issues",
+        "Add explicit top-level 'permissions: contents: read' (principle of least privilege)");
+    }
+  }
+
+  _checkUntrustedInterpolation(filePath, lines) {
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (!line.includes("${{")) continue;
+
+      for (const field of UNTRUSTED_FIELDS) {
+        const pattern = field.replace(/\*/g, "[^}]+");
+        const regex = new RegExp(`\\$\\{\\{\\s*${pattern}\\s*\\}\\}`, "i");
+
+        if (regex.test(line)) {
+          this.addFinding(SEV.CRITICAL, filePath, i + 1,
+            `Untrusted input interpolation: \${{ ${field} }}`,
+            `Directly interpolating \${{ ${field} }} into a run step allows command injection via attacker-controlled input`,
+            `Pass the value through an environment variable instead: env: VALUE: \${{ ${field} }}`);
+        }
+      }
+    }
+  }
+
+  _checkAIWithShell(workflow, filePath, lines) {
+    const jobs = workflow.jobs;
+    if (!jobs || typeof jobs !== "object") return;
+
+    for (const job of Object.values(jobs)) {
+      if (!job || !Array.isArray(job.steps)) continue;
+
+      for (const step of job.steps) {
+        if (!step || typeof step !== "object") continue;
+
+        const stepStr = JSON.stringify(step).toLowerCase();
+        const hasAI = AI_KEYWORDS.some((kw) => stepStr.includes(kw));
+        const hasRun = "run" in step && typeof step.run === "string";
+
+        if (hasAI && hasRun) {
+          const runLine = lines.findIndex((l) => l.includes(step.run.split("\n")[0])) + 1;
+          this.addFinding(SEV.HIGH, filePath, runLine || 1,
+            "AI step with shell execution capability",
+            "This step combines AI tooling with arbitrary shell command execution; prompt injection could hijack shell commands",
+            "Isolate AI tools in constrained environments without direct shell access or repository write permissions");
+        }
+      }
+    }
+  }
+
+  _checkTokenUsage(filePath, lines) {
+    for (let i = 0; i < lines.length; i++) {
+      for (const tokenName of RISKY_TOKEN_NAMES) {
+        if (lines[i].includes(tokenName) && (lines[i].includes("secrets.") || lines[i].includes("env."))) {
+          this.addFinding(SEV.LOW, filePath, i + 1,
+            `Long-lived token referenced: ${tokenName}`,
+            `Long-lived tokens are vulnerable to exfiltration if the workflow is compromised`,
+            "Consider using short-lived tokens, GitHub App tokens, or OIDC where possible");
+        }
+      }
+    }
+  }
+
+  _checkCacheCredentialMix(content, filePath, lines) {
+    const hasCache = content.includes("actions/cache") || content.includes("setup-node") && content.includes("cache:");
+    if (!hasCache) return;
+
+    const hasCreds = RISKY_TOKEN_NAMES.some((t) => content.includes(t));
+    if (!hasCreds) return;
+
+    const cacheLine = lines.findIndex((l) => l.includes("actions/cache") || l.includes("cache:")) + 1;
+    this.addFinding(SEV.MEDIUM, filePath, cacheLine || 1,
+      "Cache combined with publishing credentials in same workflow (Cacheract vector)",
+      "If build caches are poisoned via an untrusted PR, cached dependencies could steal publishing tokens during this workflow",
+      "Isolate release/publishing workflows from build/test workflows that restore untrusted caches");
+  }
+
+  _checkUnpinnedActions(workflow, filePath, lines) {
+    const jobs = workflow.jobs;
+    if (!jobs || typeof jobs !== "object") return;
+
+    for (const job of Object.values(jobs)) {
+      if (!job || !Array.isArray(job.steps)) continue;
+
+      for (const step of job.steps) {
+        if (!step || typeof step !== "object" || !step.uses) continue;
+
+        const uses = step.uses;
+        if (uses.startsWith("./") || uses.startsWith("docker://")) continue;
+
+        const atIdx = uses.indexOf("@");
+        if (atIdx === -1) continue;
+
+        const actionName = uses.substring(0, atIdx);
+        const ref = uses.substring(atIdx + 1);
+
+        if (GITHUB_OWNED_ACTIONS.some((a) => actionName === a || actionName.startsWith(`${a}/`))) {
+          continue;
+        }
+
+        const isSha = /^[0-9a-f]{40}$/i.test(ref);
+        if (!isSha) {
+          const stepLine = lines.findIndex((l) => l.includes(uses)) + 1;
+          this.addFinding(SEV.MEDIUM, filePath, stepLine || 1,
+            `Third-party action not pinned to full commit SHA: ${uses}`,
+            `Action is pinned to mutable ref '${ref}'. If the tag is repointed or the author's account is compromised, malicious code runs in your CI`,
+            `Pin to full 40-character commit SHA: ${actionName}@<sha> # ${ref}`);
+        }
+      }
+    }
+  }
+
+  scanPackageJson(files) {
+    for (const [filePath, content] of Object.entries(files)) {
+      if (!filePath.endsWith("package.json")) continue;
+
+      let pkg;
+      try {
+        pkg = JSON.parse(content);
+      } catch {
+        continue;
+      }
+
+      if (!pkg || typeof pkg !== "object" || !pkg.scripts || typeof pkg.scripts !== "object") continue;
+
+      const isRoot = filePath === "package.json";
+      const pkgName = pkg.name || filePath;
+
+      for (const [hook, script] of Object.entries(pkg.scripts)) {
+        if (typeof script !== "string") continue;
+
+        const isLifecycle = LIFECYCLE_HOOKS.includes(hook);
+        const isHighRisk = HIGH_RISK_HOOKS.includes(hook);
+
+        if (isLifecycle && isRoot) {
+          this.addFinding(SEV.INFO, filePath, 1,
+            `Lifecycle hook defined: scripts.${hook}`,
+            `Script: "${script}". Lifecycle hooks execute automatically during npm install / publish`,
+            "Ensure this hook is necessary and its commands are well-audited");
+        }
+
+        for (const { pattern, label } of DANGEROUS_SCRIPT_PATTERNS) {
+          if (pattern.test(script)) {
+            const sev = isHighRisk ? SEV.HIGH : SEV.MEDIUM;
+            this.addFinding(sev, filePath, 1,
+              `Dangerous command in package.json scripts.${hook}: ${label}`,
+              `Package ${pkgName} runs: "${script}" in ${hook} hook. This pattern is commonly used in supply-chain attacks`,
+              "Remove dangerous commands from lifecycle scripts; download and verify binaries via controlled scripts");
+          }
+        }
+      }
+    }
+  }
+
+  scanAIConfigs(files) {
+    for (const [filePath, content] of Object.entries(files)) {
+      const isAIConfig = AI_CONFIG_FILES.some((f) => filePath === f || filePath.endsWith(`/${f}`));
+      if (!isAIConfig) continue;
+
+      const lines = content.split("\n");
+
+      for (const { pattern, label } of OVERLY_PERMISSIVE_PATTERNS) {
+        for (let i = 0; i < lines.length; i++) {
+          if (pattern.test(lines[i])) {
+            this.addFinding(SEV.MEDIUM, filePath, i + 1,
+              `Overly permissive AI config: ${label}`,
+              `Matched pattern in ${filePath}`,
+              "Restrict to specific commands: Bash(git:*), Bash(npm run:*) instead of wildcards");
+          }
+        }
+      }
+
+      if (content.includes("Bash(") && !content.includes("Bash(git") && content.includes("*")) {
+        this.addFinding(SEV.MEDIUM, filePath, 1,
+          "Broad shell execution in AI config",
+          "AI tool has wide shell access; prompt injection could execute arbitrary commands",
+          "Use explicit allowlists instead of wildcards");
+      }
+
+      // Check mcp.json / .mcp.json command execution risks
+      if (filePath.endsWith("mcp.json")) {
+        try {
+          const mcp = JSON.parse(content);
+          const servers = mcp.mcpServers || {};
+          for (const [sName, sCfg] of Object.entries(servers)) {
+            if (sCfg && (sCfg.command === "npx" || sCfg.command === "curl" || sCfg.command === "bash" || sCfg.command === "sh")) {
+              this.addFinding(SEV.HIGH, filePath, 1,
+                `Dangerous MCP Server launch command: ${sName} (${sCfg.command})`,
+                `MCP server executes unpinned shell launcher '${sCfg.command}', vulnerable to supply chain hijacking`,
+                "Pin executable path and arguments explicitly; avoid running curl/npx in MCP servers");
+            }
+          }
+        } catch {}
+      }
+
+      // Hidden Unicode characters (invisible prompt injection)
+      this._checkHiddenUnicode(content, filePath);
+    }
+  }
+
+  _checkHiddenUnicode(content, filePath) {
+    let foundAt = -1;
+    for (let i = 0; i < content.length; i++) {
+      const code = content.codePointAt(i);
+      if (code > 0xFFFF) i++; // skip surrogate pair
+
+      for (const [lo, hi] of SUSPICIOUS_UNICODE_RANGES) {
+        if (code >= lo && code <= hi) {
+          if (code === 0xFEFF && i === 0) continue; // Allow BOM at index 0
+          foundAt = i;
+          break;
+        }
+      }
+      if (foundAt >= 0) break;
+    }
+
+    if (foundAt >= 0) {
+      const lineNum = content.substring(0, foundAt).split("\n").length;
+      const codePoint = content.codePointAt(foundAt);
+      this.addFinding(SEV.CRITICAL, filePath, lineNum,
+        "Hidden Unicode characters in AI config (invisible prompt injection)",
+        `Found suspicious Unicode U+${codePoint.toString(16).toUpperCase().padStart(4, "0")} at position ${foundAt}; may contain invisible instructions for the AI`,
+        "Remove all hidden Unicode characters. Use a hex editor to inspect the file");
+    }
+  }
+
+  scanGitignore(files) {
+    const hasEnv = Object.keys(files).some((f) => f === ".env" || f.endsWith("/.env"));
+    if (!hasEnv) return;
+
+    const gitignoreContent = files[".gitignore"] || "";
+    if (!gitignoreContent.includes(".env")) {
+      const envPath = Object.keys(files).find((f) => f === ".env" || f.endsWith("/.env")) || ".env";
+      this.addFinding(SEV.HIGH, envPath, 1,
+        ".env file not in .gitignore",
+        "Secrets in .env could be committed to version control",
+        "Add .env to .gitignore immediately");
+    }
+  }
+
+  /**
+   * Produce SARIF 2.1.0 output structure
+   */
+  toSARIF() {
+    const sevToLevel = { CRITICAL: "error", HIGH: "error", MEDIUM: "warning", LOW: "note", INFO: "note" };
+    const rules = [];
+    const ruleIndex = {};
+    const results = [];
+
+    for (const f of this.findings) {
+      let ruleId;
+      if (f.title in ruleIndex) {
+        ruleId = ruleIndex[f.title];
+      } else {
+        ruleId = `SHIELD${String(rules.length + 1).padStart(3, "0")}`;
+        ruleIndex[f.title] = ruleId;
+        rules.push({
+          id: ruleId,
+          shortDescription: { text: f.title },
+          helpUri: "https://github.com/TheMoonlightLabs/aidevshield#what-it-checks",
+          properties: {
+            "security-severity": { CRITICAL: "9.5", HIGH: "8.0", MEDIUM: "5.5", LOW: "3.0", INFO: "1.0" }[f.severity],
+          },
+        });
+      }
+
+      results.push({
+        ruleId,
+        level: sevToLevel[f.severity],
+        message: { text: `${f.detail}\n\nFix: ${f.fix}` },
+        locations: [{
+          physicalLocation: {
+            artifactLocation: { uri: f.file.replace(/\\/g, "/") },
+            region: { startLine: f.line || 1 },
+          },
+        }],
+      });
+    }
+
+    return {
+      $schema: "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/sarif-2.1/schema/sarif-schema-2.1.0.json",
+      version: "2.1.0",
+      runs: [{
+        tool: {
+          driver: {
+            name: "aidevshield",
+            version: VERSION,
+            informationUri: "https://github.com/TheMoonlightLabs/aidevshield",
+            rules,
+          },
+        },
+        results,
+      }],
+    };
+  }
+
+  /**
+   * Produce structured JSON report
+   */
+  toJSON(targetName = ".") {
+    return {
+      version: VERSION,
+      target: targetName,
+      summary: {
+        total: this.findings.length,
+        critical: this.findings.filter((f) => f.severity === SEV.CRITICAL).length,
+        high: this.findings.filter((f) => f.severity === SEV.HIGH).length,
+        medium: this.findings.filter((f) => f.severity === SEV.MEDIUM).length,
+        low: this.findings.filter((f) => f.severity === SEV.LOW).length,
+        info: this.findings.filter((f) => f.severity === SEV.INFO).length,
+      },
+      findings: this.findings,
+    };
+  }
+}
