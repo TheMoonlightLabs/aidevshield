@@ -3,7 +3,7 @@
 
 import yaml from "js-yaml";
 
-export const VERSION = "1.4.0";
+export const VERSION = "1.5.0";
 
 export const SEV = Object.freeze({
   CRITICAL: "CRITICAL",
@@ -166,6 +166,7 @@ export class AuditEngine {
     this.scanGitignore(normalizedFiles);
     this.scanRawLogs(normalizedFiles);
     this.scanSqlMigrations(normalizedFiles);
+    this.scanMcpTools(normalizedFiles);
 
     this.findings.sort((a, b) => SEV_ORDER[a.severity] - SEV_ORDER[b.severity]);
     return this.findings;
@@ -766,6 +767,107 @@ export class AuditEngine {
         "Hidden Unicode characters in AI config (invisible prompt injection)",
         `Found suspicious Unicode U+${codePoint.toString(16).toUpperCase().padStart(4, "0")} at position ${foundAt}; may contain invisible instructions for the AI`,
         "Remove all hidden Unicode characters. Use a hex editor to inspect the file");
+    }
+  }
+
+  scanMcpTools(files) {
+    // sig-008: Multi-server MCP tool collision & mutating tool idempotency-key lint
+    // Primary demand: r/mcp/1yoomra (timeout retries causing double-write) & r/ClaudeAI/1yl9ipp (cross-server tool-name collision)
+    const MUTATING_PREFIXES = ["create_", "charge_", "send_", "delete_", "update_", "insert_", "transfer_", "pay_", "execute_"];
+
+    const toolRegistrations = []; // Array of { server, name, description, inputSchema, filePath, line }
+
+    for (const [filePath, content] of Object.entries(files)) {
+      if (!filePath.endsWith("mcp.json") && !filePath.includes("mcp") && !filePath.endsWith("tools.json") && !filePath.endsWith(".json")) {
+        continue;
+      }
+
+      try {
+        const data = JSON.parse(content);
+        // Case A: array of tool definitions directly, or fixture format
+        let toolsList = [];
+        if (Array.isArray(data)) {
+          toolsList = data;
+        } else if (Array.isArray(data.tools)) {
+          toolsList = data.tools;
+        } else if (data.mcpServers && typeof data.mcpServers === "object") {
+          // If servers define static tools
+          for (const [srvName, srvCfg] of Object.entries(data.mcpServers)) {
+            if (Array.isArray(srvCfg.tools)) {
+              for (const t of srvCfg.tools) {
+                toolsList.push({ server: srvName, ...t });
+              }
+            }
+          }
+        }
+
+        for (const t of toolsList) {
+          if (t && typeof t === "object" && t.name) {
+            toolRegistrations.push({
+              server: t.server || "default",
+              name: t.name,
+              description: t.description || "",
+              inputSchema: t.inputSchema || {},
+              filePath,
+            });
+          }
+        }
+      } catch {}
+    }
+
+    // 1. Detect MCP_TOOL_NAME_COLLISION (HIGH)
+    const nameMap = new Map();
+    for (const t of toolRegistrations) {
+      if (!nameMap.has(t.name)) {
+        nameMap.set(t.name, []);
+      }
+      nameMap.get(t.name).push(t);
+    }
+
+    for (const [toolName, entries] of nameMap.entries()) {
+      if (entries.length > 1) {
+        // Distinct servers colliding on tool name
+        const servers = [...new Set(entries.map((e) => e.server))];
+        if (servers.length > 1) {
+          const first = entries[0];
+          this.addFinding(
+            SEV.HIGH,
+            first.filePath,
+            1,
+            `MCP_TOOL_NAME_COLLISION: '${toolName}' collision across servers (${servers.join(", ")})`,
+            `Cross-server tool name collision detected for '${toolName}' across servers [${servers.join(", ")}]. This leads to wrong-server tool invocation and unintended side-effects.`,
+            `Namespace tool names with a server-specific prefix (e.g., '${servers[0]}_${toolName}') or enforce strict server scoping.`
+          );
+        }
+      }
+    }
+
+    // 2. Detect MCP_MUTATING_NO_IDEMPOTENCY_KEY (MEDIUM)
+    for (const t of toolRegistrations) {
+      const isMutating = MUTATING_PREFIXES.some((pfx) => t.name.toLowerCase().startsWith(pfx));
+      if (isMutating) {
+        const schema = t.inputSchema || {};
+        const props = schema.properties || {};
+        const propKeys = Object.keys(props).map((k) => k.toLowerCase());
+        const required = (schema.required || []).map((k) => k.toLowerCase());
+
+        const hasIdempotency =
+          propKeys.includes("idempotency_key") ||
+          propKeys.includes("idempotencykey") ||
+          propKeys.includes("client_request_token") ||
+          propKeys.includes("request_id");
+
+        if (!hasIdempotency) {
+          this.addFinding(
+            SEV.MEDIUM,
+            t.filePath,
+            1,
+            `MCP_MUTATING_NO_IDEMPOTENCY_KEY: Mutating tool '${t.name}' missing idempotency_key`,
+            `Mutating MCP tool '${t.name}' on server '${t.server}' does not accept an idempotency_key. Client timeout retries can trigger duplicate side-effects (e.g. double-charging or duplicate message sends).`,
+            `Add an 'idempotency_key' property (type: string) to inputSchema and persist transaction hashes on the server.`
+          );
+        }
+      }
     }
   }
 
