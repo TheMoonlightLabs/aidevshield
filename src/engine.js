@@ -3,7 +3,7 @@
 
 import yaml from "js-yaml";
 
-export const VERSION = "1.7.0";
+export const VERSION = "1.8.0";
 
 export const SEV = Object.freeze({
   CRITICAL: "CRITICAL",
@@ -1157,6 +1157,157 @@ export class AuditEngine {
         pinned_tool_count: pinnedTools.length,
         current_tool_count: currentTools.length,
       }
+    };
+  }
+
+  /**
+   * sig-011: Deterministic OAuth 2.1 Discovery & PKCE Downgrade Audit.
+   * Audits MCP servers for RFC 9728 Protected Resource Metadata,
+   * RFC 7636 PKCE S256-only enforcement (flagging forbidden 'plain' method),
+   * RFC 8707 Resource Indicators (preventing cross-server token replay),
+   * and RFC 8414 HTTPS Issuer enforcement (blocking cleartext http:// issuers).
+   *
+   * @param {Object} input - Discovery payload containing mcp_url, unauth_status, www_authenticate, prm_status, prm, as_metadata
+   * @returns {Object} { compliant: boolean, severity: string, rule_ids: string[], findings: Object[] }
+   */
+  auditMCPOAuth(input) {
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
+      return {
+        compliant: false,
+        severity: SEV.CRITICAL,
+        rule_ids: ["MCP_OAUTH_INVALID_PAYLOAD"],
+        findings: [{
+          rule_id: "MCP_OAUTH_INVALID_PAYLOAD",
+          severity: SEV.CRITICAL,
+          title: "MCP_OAUTH_INVALID_PAYLOAD: Missing or invalid audit input object",
+          detail: "Audit input must be a non-null JSON object.",
+          fix: "Provide input containing unauth_status, www_authenticate, prm, and as_metadata.",
+        }]
+      };
+    }
+
+    const findings = [];
+    const ruleIds = new Set();
+
+    const mcpUrl = typeof input.mcp_url === "string" ? input.mcp_url : "";
+    const unauthStatus = input.unauth_status;
+    const wwwAuth = typeof input.www_authenticate === "string" ? input.www_authenticate : "";
+    const prmStatus = input.prm_status;
+    const prm = input.prm && typeof input.prm === "object" ? input.prm : null;
+    const asMeta = input.as_metadata && typeof input.as_metadata === "object" ? input.as_metadata : null;
+
+    // 1. Check RFC 9728 Protected Resource Metadata (PRM)
+    // WWW-Authenticate header must contain resource_metadata and PRM endpoint must return valid status/metadata
+    const hasPrmInHeader = /resource_metadata\s*=\s*["']?https?:\/\/[^"'\s]+/i.test(wwwAuth);
+    const prmAvailable = prmStatus === 200 && prm !== null;
+
+    if (!hasPrmInHeader || !prmAvailable) {
+      ruleIds.add("MCP_OAUTH_MISSING_PRM");
+      findings.push({
+        rule_id: "MCP_OAUTH_MISSING_PRM",
+        severity: SEV.CRITICAL,
+        title: "MCP_OAUTH_MISSING_PRM: Missing RFC 9728 Protected Resource Metadata",
+        detail: `MCP endpoint '${mcpUrl}' 401 unauthenticated response omits 'WWW-Authenticate: Bearer resource_metadata=...' or /.well-known/oauth-protected-resource returned non-200 status (${prmStatus || "missing"}).`,
+        fix: "Implement RFC 9728 Protected Resource Metadata header on 401 responses and serve valid JSON at /.well-known/oauth-protected-resource.",
+      });
+    }
+
+    // 2. Check RFC 7636 PKCE S256-only enforcement (OAuth 2.1 forbids 'plain' code_challenge_method)
+    if (asMeta) {
+      const challengeMethods = Array.isArray(asMeta.code_challenge_methods_supported)
+        ? asMeta.code_challenge_methods_supported
+        : [];
+      
+      const hasPlain = challengeMethods.some((m) => typeof m === "string" && m.toLowerCase() === "plain");
+      if (hasPlain) {
+        ruleIds.add("MCP_OAUTH_PKCE_PLAIN");
+        findings.push({
+          rule_id: "MCP_OAUTH_PKCE_PLAIN",
+          severity: SEV.HIGH,
+          title: "MCP_OAUTH_PKCE_PLAIN: Authorization server advertises OAuth-2.1-forbidden 'plain' PKCE",
+          detail: "Authorization server advertises 'plain' in code_challenge_methods_supported. OAuth 2.1 requires S256 and strictly disallows 'plain' PKCE to prevent authorization code interception.",
+          fix: "Remove 'plain' from code_challenge_methods_supported and require S256 code challenge method.",
+        });
+      }
+
+      // 3. Check RFC 8707 Resource Indicators
+      // Prevents audience-less token replay across distinct MCP servers
+      const resourceIndicatorsSupported = Boolean(
+        asMeta.resource_indicators_supported === true ||
+        (Array.isArray(asMeta.resource_indicators_supported) && asMeta.resource_indicators_supported.length > 0)
+      );
+
+      if (!resourceIndicatorsSupported) {
+        ruleIds.add("MCP_OAUTH_NO_RESOURCE_INDICATOR");
+        findings.push({
+          rule_id: "MCP_OAUTH_NO_RESOURCE_INDICATOR",
+          severity: SEV.HIGH,
+          title: "MCP_OAUTH_NO_RESOURCE_INDICATOR: Missing RFC 8707 Resource Indicators support",
+          detail: "Authorization server omits 'resource_indicators_supported: true'. Without RFC 8707 resource indicators, access tokens lack audience binding and can be replayed across distinct MCP servers.",
+          fix: "Enable RFC 8707 resource indicators on the authorization server and advertise 'resource_indicators_supported: true'.",
+        });
+      }
+
+      // 4. Check HTTPS Insecure Issuer (RFC 8414 & OAuth 2.1 require TLS except localhost)
+      const issuer = typeof asMeta.issuer === "string" ? asMeta.issuer : "";
+      const authEndpoint = typeof asMeta.authorization_endpoint === "string" ? asMeta.authorization_endpoint : "";
+      const tokenEndpoint = typeof asMeta.token_endpoint === "string" ? asMeta.token_endpoint : "";
+      
+      const isInsecure = (url) => {
+        if (!url) return false;
+        try {
+          const parsed = new URL(url);
+          if (parsed.protocol === "http:") {
+            const host = parsed.hostname.toLowerCase();
+            return host !== "localhost" && host !== "127.0.0.1" && host !== "[::1]";
+          }
+          return false;
+        } catch {
+          return url.startsWith("http://") && !url.startsWith("http://localhost") && !url.startsWith("http://127.0.0.1");
+        }
+      };
+
+      const prmServers = prm && Array.isArray(prm.authorization_servers) ? prm.authorization_servers : [];
+      const hasHttpPrmServer = prmServers.some((srv) => isInsecure(srv));
+
+      if (isInsecure(issuer) || isInsecure(authEndpoint) || isInsecure(tokenEndpoint) || hasHttpPrmServer) {
+        ruleIds.add("MCP_OAUTH_INSECURE_ISSUER");
+        findings.push({
+          rule_id: "MCP_OAUTH_INSECURE_ISSUER",
+          severity: SEV.CRITICAL,
+          title: "MCP_OAUTH_INSECURE_ISSUER: Non-TLS cleartext HTTP authorization server or issuer",
+          detail: `Protected resource or authorization metadata references non-TLS cleartext http:// endpoint (${issuer || prmServers[0] || authEndpoint}). OAuth 2.1 mandates TLS encryption for all endpoints outside localhost.`,
+          fix: "Enforce HTTPS for all authorization server endpoints, metadata URLs, and resource identifiers.",
+        });
+      }
+    } else {
+      // Missing authorization server metadata entirely
+      ruleIds.add("MCP_OAUTH_MISSING_AS_METADATA");
+      findings.push({
+        rule_id: "MCP_OAUTH_MISSING_AS_METADATA",
+        severity: SEV.HIGH,
+        title: "MCP_OAUTH_MISSING_AS_METADATA: Missing authorization server metadata",
+        detail: "No authorization server metadata (RFC 8414) was provided or resolved for auditing.",
+        fix: "Serve valid RFC 8414 authorization server metadata at /.well-known/oauth-authorization-server.",
+      });
+    }
+
+    const compliant = findings.length === 0;
+    let severity = "NONE";
+    if (findings.some((f) => f.severity === SEV.CRITICAL)) {
+      severity = SEV.CRITICAL;
+    } else if (findings.some((f) => f.severity === SEV.HIGH)) {
+      severity = SEV.HIGH;
+    } else if (findings.some((f) => f.severity === SEV.MEDIUM)) {
+      severity = SEV.MEDIUM;
+    }
+
+    return {
+      version: VERSION,
+      compliant,
+      severity,
+      rule_ids: Array.from(ruleIds),
+      findings,
     };
   }
 }
