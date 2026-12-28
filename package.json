@@ -1,6 +1,6 @@
 {
   "name": "aidevshield",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "description": "Security scanner for AI coding tool configurations. npm audit for AI workflows.",
   "main": "aidevshield.js",
   "bin": {
