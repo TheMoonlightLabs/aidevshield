@@ -3,7 +3,7 @@
 
 import yaml from "js-yaml";
 
-export const VERSION = "1.1.0";
+export const VERSION = "1.2.0";
 
 export const SEV = Object.freeze({
   CRITICAL: "CRITICAL",
@@ -198,6 +198,47 @@ export class AuditEngine {
       this._checkTokenUsage(filePath, lines);
       this._checkCacheCredentialMix(content, filePath, lines);
       this._checkUnpinnedActions(workflow, filePath, lines);
+      this._checkUngatedMatrixTrigger(workflow, content, filePath, lines);
+    }
+  }
+
+  _checkUngatedMatrixTrigger(workflow, content, filePath, lines) {
+    // sig-003: coding-agent PRs trigger full CI matrices on every push without ready_for_review gating
+    const triggers = workflow.on || workflow.true;
+    if (!triggers) return;
+
+    const hasPR = typeof triggers === "string"
+      ? triggers === "pull_request"
+      : Array.isArray(triggers)
+        ? triggers.includes("pull_request")
+        : typeof triggers === "object" && triggers !== null
+          ? "pull_request" in triggers
+          : false;
+
+    if (!hasPR) return;
+
+    const jobs = workflow.jobs;
+    if (!jobs || typeof jobs !== "object") return;
+
+    for (const [jobName, job] of Object.entries(jobs)) {
+      if (!job || typeof job !== "object") continue;
+      const strategy = job.strategy;
+      if (!strategy || typeof strategy !== "object" || !strategy.matrix) continue;
+
+      // Check if pull_request has types filter including ready_for_review or if job has 'if: !github.event.pull_request.draft'
+      const prConfig = typeof triggers === "object" && !Array.isArray(triggers) ? triggers.pull_request : null;
+      const hasTypes = prConfig && typeof prConfig === "object" && Array.isArray(prConfig.types);
+      const gatesDraft = hasTypes && (prConfig.types.includes("ready_for_review") || prConfig.types.includes("review_requested"));
+      const jobIf = typeof job.if === "string" ? job.if : "";
+      const hasJobDraftGate = jobIf.includes("draft") || jobIf.includes("ready_for_review");
+
+      if (!gatesDraft && !hasJobDraftGate) {
+        const lineNum = lines.findIndex((l) => l.includes("matrix:")) + 1;
+        this.addFinding(SEV.MEDIUM, filePath, lineNum || 1,
+          `Ungated CI matrix on pull_request: job '${jobName}' (sig-003)`,
+          `Job '${jobName}' defines a matrix build on pull_request without gating draft PRs or ready_for_review types. Automated coding agents pushing WIP commits trigger full matrix runs on every push, exploding CI minutes`,
+          "Gate matrix jobs with 'if: !github.event.pull_request.draft' or specify 'types: [opened, synchronize, ready_for_review]'");
+      }
     }
   }
 
