@@ -121,7 +121,29 @@ jobs:
   assert(findings.some(f => f.severity === SEV.HIGH && f.title.includes("Unmasked transformed secret")), "Should catch unmasked base64 secret in workflow (sig-005)");
   console.log("PASS: sig-005 transformed secret detection verified");
 
-  console.log("\nAll 8 AuditEngine core test suites passed successfully!");
+  // Test 9: sig-007 Postgres PII masking drift detection
+  findings = engine.scan({
+    "greenmask.yaml": `
+tables:
+  - name: customers
+    columns:
+      - email
+      - full_name
+`,
+    "migrations/001_add_customers.sql": `
+ALTER TABLE customers ADD COLUMN iban VARCHAR(34);
+ALTER TABLE customers ADD COLUMN preferred_locale VARCHAR(16);
+ALTER TABLE public.users ADD COLUMN "Phone_Number" TEXT;
+ALTER TABLE accounts RENAME COLUMN legacy_key TO credit_card_num;
+`
+  });
+  assert(findings.some(f => f.severity === SEV.HIGH && f.title.includes("customers.iban")), "Should catch unmasked customers.iban (sig-007)");
+  assert(findings.some(f => f.severity === SEV.HIGH && f.title.includes("users.phone_number")), "Should catch unmasked users.phone_number with quoted/schema (sig-007)");
+  assert(findings.some(f => f.severity === SEV.HIGH && f.title.includes("accounts.credit_card_num")), "Should catch unmasked accounts.credit_card_num on RENAME (sig-007)");
+  assert(!findings.some(f => f.title.includes("customers.preferred_locale")), "Should not flag safe non-PII preferred_locale");
+  console.log("PASS: sig-007 Postgres PII masking drift detection verified");
+
+  console.log("\nAll 9 AuditEngine core test suites passed successfully!");
 }
 
 run().catch(err => {
