@@ -236,7 +236,7 @@ const LANDING_PAGE_HTML = `<!DOCTYPE html>
   <div class="container">
     <header>
       <span class="badge">Open Source Security</span>
-      <h1>aidevshield v1.1.0</h1>
+      <h1>aidevshield v1.2.0</h1>
       <p class="lead">Static security analyzer for AI coding configurations, GitHub Actions workflows, and npm lifecycle scripts.</p>
       <div class="nav-links">
         <a href="/api/openapi.json">OpenAPI Spec (/api/openapi.json)</a>
@@ -254,6 +254,7 @@ const LANDING_PAGE_HTML = `<!DOCTYPE html>
           <select id="sample-select" onchange="loadSample()">
             <option value="clinejection">Clinejection: Wildcard Users + Issue Title Injection</option>
             <option value="pwnrequest">Pwn Request: pull_request_target with Untrusted Checkout</option>
+            <option value="matrix-explosion">sig-003: Ungated CI Matrix Trigger on Agent PRs</option>
             <option value="ai-shell">AI Action with Arbitrary Shell Execution</option>
             <option value="lifecycle">npm package.json: Remote Code Execution via curl | sh</option>
             <option value="unicode">Invisible Prompt Injection (.cursorrules Hidden Unicode)</option>
@@ -307,6 +308,10 @@ const LANDING_PAGE_HTML = `<!DOCTYPE html>
       pwnrequest: {
         path: ".github/workflows/pr-deploy.yml",
         content: "name: PR Preview Deploy\\non: pull_request_target\\n\\njobs:\\n  deploy:\\n    runs-on: ubuntu-latest\\n    steps:\\n      - uses: actions/checkout@v4\\n        with:\\n          ref: \${{ github.event.pull_request.head.sha }}\\n      - run: npm install && npm run build"
+      },
+      "matrix-explosion": {
+        path: ".github/workflows/ci-matrix.yml",
+        content: "name: Heavy Matrix CI\\non: pull_request\\n\\njobs:\\n  test:\\n    runs-on: ubuntu-latest\\n    strategy:\\n      matrix:\\n        node: [18, 20, 22]\\n        os: [ubuntu-latest, macos-latest, windows-latest]\\n    steps:\\n      - uses: actions/checkout@v4\\n      - run: npm test"
       },
       "ai-shell": {
         path: ".github/workflows/ai-assistant.yml",
@@ -522,7 +527,7 @@ export default {
         supported_checks: [
           "wildcard_users", "untrusted_interpolation", "pwn_request",
           "unpinned_actions", "cacheract", "lifecycle_rce", "hidden_unicode_prompt_injection",
-          "mcp_command_risks", "env_exposure"
+          "mcp_command_risks", "env_exposure", "sig003_ungated_matrix_prs"
         ],
         timestamp: new Date().toISOString()
       }), {
